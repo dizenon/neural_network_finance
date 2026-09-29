@@ -1,0 +1,7 @@
+name: crypto_hourly
+source: binance
+interval: 1h
+universe: configs/universes/crypto_major.csv
+start: "2017-08-01"
+split: {train_end: "2022-12-31", val_end: "2023-12-31", holdout_mod: 10}
+min_bars: 2000

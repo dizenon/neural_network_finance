@@ -1,0 +1,7 @@
+name: us_stocks_daily
+source: yahoo
+interval: 1d
+universe: configs/universes/us_stocks_daily.csv
+start: "1990-01-01"
+split: {train_end: "2018-12-31", val_end: "2021-12-31", holdout_mod: 10}
+min_bars: 600

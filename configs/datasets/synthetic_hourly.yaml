@@ -1,0 +1,6 @@
+name: synthetic_hourly
+source: synthetic
+interval: 1h
+start: "2015-01-01"
+synthetic: {n_series: 24, n_bars: 6000, seed: 0}
+split: {train_end: "2015-06-30", val_end: "2015-07-31", holdout_mod: 4}

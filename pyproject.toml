@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "marketgpt"
+version = "0.1.0"
+description = "A GPT-style generative model for financial price and volume series"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.11",
+    "torch>=2.2",
+    "pyyaml>=6.0",
+    "matplotlib>=3.8",
+    "requests>=2.31",
+    "yfinance>=0.2.54",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+marketgpt = "marketgpt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: trains a model (minutes)"]
+addopts = "-m 'not slow'"
