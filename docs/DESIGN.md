@@ -28,9 +28,11 @@ price + volume bars the way an LLM reads words, and continues it as a series of 
     runs fine on CPU.
 
 **Status.**
-- M0 is done: this document is committed as `docs/DESIGN.md` on branch `claude/clever-franklin-vm7a6c`.
-- Next: milestones M1–M9 (§16), in order, starting when the user says go.
-- Each milestone is committed only when its tests pass.
+- M0–M9 are implemented on branch `claude/clever-franklin-vm7a6c`.
+- All fast tests and the slow end-to-end tests pass.
+- Small implementation details beyond this spec:
+  - Sampled training batches also carry `dataset` and `start` fields, used by tests.
+  - Final retraining caps `warmup_steps` at half of its step count.
 
 ---
 
