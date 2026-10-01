@@ -62,6 +62,8 @@ Pipeline: `sources/*` → `cleaning.py` → `tokenizer.py` → `dataset.py` → 
 
 ## Rules
 
+- Challenge the user whenever you genuinely disagree with a request or decision. Say so plainly and briefly,
+  explain why, and offer the alternative. Do this before doing the work, not after.
 - Keep all tests green. Never loosen a threshold or skip a test to get green.
 - The end-to-end tests are the guards against look-ahead: the i.i.d.-token leakage control, plus the causality,
   KV-cache and padding tests.
