@@ -1,0 +1,3 @@
+name: stocks_daily_small
+datasets: [{name: us_stocks_daily, weight: 1.0}]
+architecture: small

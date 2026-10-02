@@ -1,0 +1,6 @@
+name: syn_flex_bracket
+datasets: [{name: synthetic_fx, weight: 1.0}]
+architecture: tiny
+shape: flexible
+management: bracket
+training: {iters: 5, pretrain_steps: 5, bc_steps: 5, bc_days: 10, val_days: 20}

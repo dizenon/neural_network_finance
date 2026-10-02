@@ -1,0 +1,6 @@
+name: syn_noedge_bracket
+datasets: [{name: synthetic_noedge, weight: 1.0}]
+architecture: tiny
+shape: firm
+management: bracket
+training: {iters: 150}

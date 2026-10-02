@@ -1,0 +1,3 @@
+name: universal_small
+datasets: [{name: us_stocks_daily, weight: 0.5}, {name: crypto_hourly, weight: 0.5}]
+architecture: small

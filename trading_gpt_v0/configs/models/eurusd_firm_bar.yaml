@@ -1,0 +1,5 @@
+name: eurusd_firm_bar
+datasets: [{name: eurusd_5m, weight: 1.0}]
+architecture: small
+shape: firm
+management: bar

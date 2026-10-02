@@ -1,0 +1,3 @@
+name: crypto_hourly_base
+datasets: [{name: crypto_hourly, weight: 1.0}]
+architecture: base

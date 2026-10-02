@@ -1,0 +1,5 @@
+name: fx_flex_mixed
+datasets: [{name: fx_majors_5m, weight: 1.0}]
+architecture: small
+shape: flexible
+management: mixed

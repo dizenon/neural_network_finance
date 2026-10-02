@@ -1,0 +1,4 @@
+name: synthetic_tiny
+datasets: [{name: synthetic_hourly, weight: 1.0}]
+architecture: tiny
+evaluation: {origin_stride: 10, max_origins: 500}

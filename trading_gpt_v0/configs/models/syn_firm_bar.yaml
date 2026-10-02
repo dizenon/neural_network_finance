@@ -1,0 +1,6 @@
+name: syn_firm_bar
+datasets: [{name: synthetic_fx, weight: 1.0}]
+architecture: tiny
+shape: firm
+management: bar
+training: {iters: 5, pretrain_steps: 5, bc_steps: 5, bc_days: 10, val_days: 20}
