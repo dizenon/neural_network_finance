@@ -1,6 +1,6 @@
 # Addition 2 — a learning toggle: is doing nothing free or punished?
 
-**Status:** designed and tested as a prototype; **not implemented yet.** Implement it by following §A literally.
+**Status:** implemented as milestones N1–N2. The patches in `docs/patches/` are kept as a record.
 
 **This document holds two things:**
 - **§A, the procedure.** It is mechanical: apply two ready patches, run the tests, commit and push.

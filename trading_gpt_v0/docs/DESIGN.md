@@ -90,6 +90,9 @@ the text below, all deliberate:
 - **`raw_interval`** defaults to `1m` for HistData files.
 - **Addition 1 (2026-10): commission per lot, and a cost input for the model.** See `docs/DESIGN_lot_commission.md`,
   which overrides §5.2 (costs), §9.1, §9.7, §9.11, §9.12, §10 (trunk), §12.5 and §13.4 where they differ.
+- **Addition 2 (2026-10): a learning toggle that can punish doing nothing.** See `docs/DESIGN_do_nothing.md`, which
+  extends §5.4 (training settings), §12.4 (PPO rewards and the log), §12.5 (card), §13.4 (report) and §15.1 (CLI,
+  `compare`, `models list`).
 
 ---
 
@@ -337,7 +340,8 @@ Validation: `d_model % n_head == 0` and `(d_model // n_head) % 2 == 0`.
 ```
 clip=0.2, gamma=1.0, gae_lambda=0.95, value_coef=0.5, entropy_start=0.01, entropy_end=0.001,
 aux_coef=0.1, bc_entry_weight=20.0, target_kl=0.02, grad_clip=0.5, weight_decay=0.01,
-beta1=0.9, beta2=0.999, min_lr_ratio=0.1, ppo_epochs=4, seed=0, device="auto"
+beta1=0.9, beta2=0.999, min_lr_ratio=0.1, ppo_epochs=4, seed=0, device="auto",
+do_nothing="free", do_nothing_punishment=0.05, do_nothing_fade=True      (DESIGN_do_nothing §2)
 ```
 
 Per-preset defaults:
@@ -1212,6 +1216,10 @@ For `it` in 0..iters−1:
    6. Store per decision row: `day_row`, `bar`, `kind`, `pos`, `lv`, `masks`, `action`, `logp`, `value`.
    7. Rewards: each decision row's reward is the sum of `r_j` from its bar+1 to the next decision's bar (the
       last one runs to the end of the day).
+   8. Doing nothing (DESIGN_do_nothing §3): when `do_nothing` is `punished`, the last decision row of every day
+      with at least one entry decision but no trade gets the punishment subtracted from its reward. The punishment
+      is `do_nothing_punishment`, times `max(0, 1 − it/max(1, (iters−1)/2))` when `do_nothing_fade` is true (0 from
+      the halfway point on).
 4. **GAE** per day over its decision rows, with γ = 1:
    - `δ_k = R_k + V_{k+1} − V_k` (V = 0 after the last row)
    - `A_k = δ_k + λ·A_{k+1}`
@@ -1234,7 +1242,8 @@ For `it` in 0..iters−1:
    - `val_utility = Σ_d w_d · mean daily u(P_day)`.
    - Append a row to `train_log.csv` with: `iter`, `stage`, `lr`, `train_utility` (the rollout's mean daily
      utility), `val_utility`, `val_pnl` (mean daily %K), `val_trades_per_day`, `policy_loss`, `value_loss`,
-     `entropy`, `approx_kl`, `aux_loss`, `elapsed_s`.
+     `entropy`, `approx_kl`, `aux_loss`, `elapsed_s`, `train_idle_share` (the share of the rollout's days with a
+     chance to trade on which no trade opened) and `punishment` (the punishment used in that iteration).
    - If `val_utility > best + 1e-4`: save `best.pt` and reset `bad`; else `bad += 1`.
    - Save `last.pt`. Stop when `bad ≥ patience`.
 
@@ -1255,7 +1264,7 @@ For `it` in 0..iters−1:
   3. Write `model_card.json` with: `name`, `created_utc`, `version`, `preset`, `arch`, `n_params`,
      `feature_version`, `shape`, `management`, `trading`, `costs`, `init_from`, `final`, `parent`,
      `datasets [{name, weight, n_series, n_train_days}]`, and
-     `training {pretrain_steps, bc_steps, iters_run, best_iter, best_val_utility, textbook_val_utility, donothing_val_utility: 0.0, wall_time_s, device}`.
+     `training {pretrain_steps, bc_steps, iters_run, best_iter, best_val_utility, textbook_val_utility, donothing_val_utility: 0.0, wall_time_s, device, do_nothing, do_nothing_punishment, do_nothing_fade}`.
      `eval: {}` is filled later.
   4. Write `training_curves.png`: validation utility and train utility against the iteration, with zero and
      textbook reference lines.
@@ -1338,6 +1347,9 @@ Trade metrics:
 - **The card** gets `eval[split][dataset][group] = {total_pnl_pct, ci_lo, ci_hi, trades_per_week, win_rate, max_dd_pct, textbook_total_pnl_pct, random_percentile, break_even_pips}`.
 
 ### 13.4 `report.md` (plain English; fixed templates filled from metrics)
+
+Under the header, after the shape, management and costs line: *"Learning: {text}"*, which says whether doing
+nothing was free or punished while the model learned (DESIGN_do_nothing §5).
 
 Required sentences, per dataset/group:
 - *"Over {n_days} trading days ({first}–{last}) the model made {total:+.1f}% of your starting capital
@@ -1428,12 +1440,12 @@ Load the `dataviz` skill before writing this file. Reuse the MarketGPT palette h
 | `data build --dataset D` | §8.4 (overwrites) |
 | `data info --dataset D` | prints the §8.4 summary from `meta.json` |
 | `new-dataset --name --source --csv-dir/--universe --format --tz --train-end --val-end [--interval]` | writes `configs/datasets/<name>.yaml` |
-| `new-model --name --datasets "a:1,b:0.5" --preset P [--shape firm\|flexible] [--management bar\|bracket\|mixed] [--init-from M]` | writes `configs/models/<name>.yaml` |
+| `new-model --name --datasets "a:1,b:0.5" --preset P [--shape firm\|flexible] [--management bar\|bracket\|mixed] [--do-nothing free\|punished] [--init-from M]` | writes `configs/models/<name>.yaml` |
 | `train --model M [--resume\|--overwrite] [--final] [--iters N] [--device D]` | §12 |
 | `evaluate --model M [--split val\|test]` (default test) | §13.3 |
 | `signal …` / `replay …` | §14 |
-| `compare --models a,b,c [--split test]` | table from the cards' `eval` (§13.3 fields); also writes `runs/compare_<split>.md` |
-| `models list` | name, final, shape, management, datasets, preset, params, best_iter, val_utility, test total %K [ci], trades/wk, created |
+| `compare --models a,b,c [--split test]` | table from the cards' `eval` (§13.3 fields) plus a "doing nothing" column; also writes `runs/compare_<split>.md` |
+| `models list` | name, final, shape, management, do_nothing, datasets, preset, params, best_iter, val_utility, test total %K [ci], trades/wk, created |
 | `pipeline --model M[,M2,…] [--final] [--overwrite]` | per model: import if a dataset's raw dir is missing or empty → build if missing → train → evaluate val → evaluate test → [final] |
 
 ### 15.2 Registry (`registry.py`, ported)

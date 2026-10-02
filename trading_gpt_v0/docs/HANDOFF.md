@@ -5,8 +5,9 @@ This document gets a new Claude session up to speed with no prior context. Read 
 **Reading order**
 1. This file.
 2. `trading_gpt_v0/docs/DESIGN.md`, the exact specification (§0 "Status" lists deviations and additions).
-3. `trading_gpt_v0/docs/DESIGN_lot_commission.md`, Addition 1. It is implemented. It is also the model for how to
-   write the next design: §A plus `docs/patches/`.
+3. `trading_gpt_v0/docs/DESIGN_lot_commission.md` (Addition 1) and `trading_gpt_v0/docs/DESIGN_do_nothing.md`
+   (Addition 2). Both are implemented. They are also the model for how to write the next design: §A plus
+   `docs/patches/`.
 4. `trading_gpt_v0/README.md`, the user-facing guide.
 5. `trading_gpt_v0/docs/reference_price_action.md`, the user's strategy document (Rule-Set A is at lines 113–119).
 
@@ -24,22 +25,27 @@ For the older sibling project, MarketGPT (the repo root), read `docs/HANDOFF.md`
 - **Addition 1 is implemented:** a commission per lot, plus a cost input the model sees.
   - Commits `c9c0b95` (L1), `32a117d` (L2) and `f8049a5` (L3).
   - The design is `docs/DESIGN_lot_commission.md`; the applied patches are kept in `docs/patches/`.
-- **Addition 2 is designed, not implemented:** a learning toggle that can punish doing nothing
-  (`docs/DESIGN_do_nothing.md`, patches in `docs/patches/`). Implement it only when the user says "implement", by
-  following its §A literally.
+- **Addition 2 is implemented:** a learning toggle, `training: {do_nothing: free | punished}` in a model YAML.
+  - When punished, a training day with a chance to trade but no trade costs `do_nothing_punishment` (% of K, default
+    0.05), fading to 0 by the halfway point of the PPO iterations unless `do_nothing_fade: false`.
+  - Validation, reports and signals use real profit only. With `free` (the default) training is bit-for-bit
+    unchanged.
+  - The design is `docs/DESIGN_do_nothing.md` (milestones N1–N2; the applied patches are in `docs/patches/`).
+- **Both additions the user asked for are done** (*"I want two things. Lets do them one by one"*). Ask what is
+  next (§11); do not assume.
 - **Repo and branch:**
   - Repo `dizenon/neural_network_finance`; branch `claude/clever-franklin-vm7a6c` (also the default branch).
-  - The last code commit is `f8049a5`; only docs commits follow it (this handoff, the CLAUDE.md design rule and the
-    Addition 2 design). Everything is pushed, with a clean working tree.
+  - The last commits are Addition 2's N1 (code) and N2 (docs); see `git log --oneline -6`. Everything is pushed,
+    with a clean working tree.
   - No pull request has been opened, and none was asked for.
 - **Code location:**
   - Everything is in `trading_gpt_v0/`: a separate Python package `trading_gpt_v0`, CLI `tgpt`, about 6,250 lines
     including tests.
   - It **never imports `marketgpt`**. Ported MarketGPT code carries `# Adapted from marketgpt/...` comments.
 - **Tests (run from `trading_gpt_v0/`):**
-  - 62 fast tests: `python -m pytest`, about 25 s.
-  - 5 slow end-to-end tests: `python -m pytest -m slow`, **about 50 min**. All green on HEAD (last run: 5 passed
-    in 2971 s).
+  - 68 fast tests: `python -m pytest`, about 25 s.
+  - 5 slow end-to-end tests: `python -m pytest -m slow`, **30–50 min**. All green (last full run, on the Addition 2
+    prototype: 5 passed in 1901 s (32 minutes)).
 - **Only verified on synthetic data.** The sandbox blocks market-data hosts, and no real-market model exists yet.
 - **Repo fix made this session (commit `826f189`).**
   - The ignore rule `models/` (meant for trained models) also matched `configs/models/`.
@@ -172,6 +178,27 @@ For the older sibling project, MarketGPT (the repo root), read `docs/HANDOFF.md`
     - the full slow suite then passed 5/5 in 49.5 min, with the planted-edge numbers identical to the prototype
 11. "update the handoff document for a fresh cold start, I will compact" → this file.
 
+**Session 3**
+
+12. "read trading_gpt_v0/docs/HANDOFF.md in full" → a summary. Then the **Addition 2 request** (their words):
+    > "I want to add a toggle for the learning. Currently, if I am not mistaken, the model learns only through
+    > positive profit as reward (and negative profit,ie loss, as punishment). Yet the model might learn to "do
+    > nothing". So I want to have a toggle for learning with two options: one being no punishment nor reward for "do
+    > nothing" (the current, default case) and the other being a slight punishment for "do nothing". Yet I am not
+    > sure how the punishment level for do nothing should be."
+    - Shown to them: the planted-edge training nearly stopped trading mid-way (validation trades per day 1.25 →
+      about 0.1 → about 1), while on noise the model kept trading.
+    - Challenge: a punishment that stays makes the model accept losing trades; a fading one was recommended.
+    - They chose **"Both, as a setting"** (fade by default). In the same answer they asked again for designs that
+      leave no room for ambiguity, and for that principle in CLAUDE.md (commit `6d1a331`).
+13. The design `docs/DESIGN_do_nothing.md` (patches N1–N2, prototype-tested), then "implement" → N1, N2 and the
+    slow suite.
+    - 18 prototype training runs (design §9): luck between random starts mattered more than the punishment; the
+      slight default changed little and stronger levels made trading worse; with costs on and no edge, punished
+      models traded more and mostly lost a little more.
+    - A first version faded the punishment to 0 only at the last iteration and left a model on costly noise trading
+      heavily (−15.4%). The final fade reaches 0 halfway through learning, a refinement of the user's choice.
+
 ## 4. The user's strategy: Rule-Set A (verbatim)
 
 From `docs/reference_price_action.md`, lines 113–119. The full document also has Rule-Sets B and C and a cited
@@ -229,7 +256,7 @@ start.
   | `evaluate --split test` (348 series-days), firm/bracket | ~1–2 min |
   | slow smoke test for `syn_firm_bar` (train 5 iterations + evaluate + replay + signal) | ~75 s |
   | slow smoke tests for `syn_firm_mixed` + `syn_flex_bracket` together | ~16 min |
-  | slow test suite | ~50 min (2971 s last run) |
+  | slow test suite | ~30–50 min (1901 s and 2971 s in the last two full runs) |
   | fast test suite | ~25 s (slower while other jobs run) |
 
   The 20 random-trader runs dominate evaluation time.
@@ -370,6 +397,10 @@ tgpt signal / replay / compare / models list / pipeline / new-dataset / new-mode
 4. Early stopping on the greedy validation utility, using a fixed validation subset (rng 12345). Firm mode samples
    only days that have a chain event.
 5. The card notes "did not beat doing nothing on validation" when the best validation utility ≤ 0.
+6. **Doing nothing** (Addition 2, `training: {do_nothing: …}`): `free` (default) or `punished`. When punished, PPO
+   subtracts `do_nothing_punishment` (% of K) from the reward of the last decision of every rollout day that had an
+   entry decision but no trade. It fades linearly to 0 by the halfway point unless `do_nothing_fade: false`. The
+   training log shows `train_idle_share` and `punishment`; the report's header says how doing nothing was treated.
 
 **Evaluation** (`evaluate.py`, `metrics.py`, `backtest.py`)
 - **Policies compared** per dataset × group (seen/unseen):
@@ -401,7 +432,7 @@ tgpt signal / replay / compare / models list / pipeline / new-dataset / new-mode
 | module | key entry points |
 |---|---|
 | `constants.py` | menus, `ACTION_FIELDS` and `A` (field → index), `WINDOW_NAMES`, `POOL_KINDS`, `BIAS_RULES`, `DETECTOR`, `scaled_detector(interval)`, `N_POS` (21), `N_LV` (36), `CURRENCIES`, `TGPTError` |
-| `config.py` | `DatasetSpec`, `ModelSpec`, `ArchSpec`, `TrainSpec`, `TradingSpec`; `load_dataset_spec(name)`, `load_model_spec(name)`, `dataset_spec_from_dict`, `model_spec_from_dict`, `resolve_arch(spec, interval)`, `resolve_train`, `resolve_trading`, `resolve_costs(spec, ds_costs)`, `dataset_costs(name, built_costs)`; `TRADING_DEFAULTS`, `TRAIN_DEFAULTS`, `PRESETS`, `COSTS_DEFAULT` (strict YAML; `_check_costs` validates every cost key) |
+| `config.py` | `DatasetSpec`, `ModelSpec`, `ArchSpec`, `TrainSpec`, `TradingSpec`; `load_dataset_spec(name)`, `load_model_spec(name)`, `dataset_spec_from_dict`, `model_spec_from_dict`, `resolve_arch(spec, interval)`, `resolve_train`, `resolve_trading`, `resolve_costs(spec, ds_costs)`, `dataset_costs(name, built_costs)`; `TRADING_DEFAULTS`, `TRAIN_DEFAULTS`, `PRESETS`, `COSTS_DEFAULT` (strict YAML; `_check_costs` validates every cost key, `_check_do_nothing` the do-nothing settings) |
 | `timeutil.py` | `to_utc(values, data_tz)`, `session_clock(ts_utc, calendar) -> (minute, label, keep)`, `day_grid(label, calendar, interval_min)`, `label_to_date`, `date_to_label` |
 | `sources/` | `get_source(name).import_data(spec, force)`, `csv_import.parse_file(path, fmt, data_tz, spread_scale)`, `csv_import.read_raw(path)`, `synthetic.generate_series(i, cfg)`, `binance.fetch_symbol(...)` |
 | `cleaning.py` | `prepare_bars(df, spec, live=False) -> Bars` (arrays + `days` DataFrame) |
@@ -412,11 +443,11 @@ tgpt signal / replay / compare / models list / pipeline / new-dataset / new-mode
 | `policy.py` | `TradingPolicy(arch, n_sizes)` with `.encode(x, asset_id)`, `.run_heads(h, pos, lv, masks, kinds, style, actions=None, greedy=False, gen=None) -> (actions, logp, entropy, value)`, `.aux(h)`, `.cost_in`; `ZeroLinear(n_in, n_out)` |
 | `baselines.py` | `Textbook(management)`, `RandomTrader(management, p_enter, seed)`, `DoNothing()`, `blank(n)` |
 | `backtest.py` | `run_days(policy, datasets, picks, trading, management, shape, costs_list, record=False) -> DayRun(daily, trades, opportunities, entries, records, rewards)`, `NeuralPolicy(model, management, device, greedy=True)`, `apply_kill_switch(daily, trades, max_dd)`, `env_for(ds, row, …)` |
-| `ppo.py` | `gae`, `rollout`, `ppo_update`, `pretrain_step`, `collect_demos`, `bc_step` |
+| `ppo.py` | `gae`, `rollout`, `ppo_update(…, punishment)`, `pretrain_step`, `collect_demos`, `bc_step`, `punishment_at(tspec, it, iters)`, `idle_days`, `idle_share`, `punish_idle_days` |
 | `train.py` | `train_model(name, resume, overwrite, final, iters, device)`, `resolve_device`, `Context(spec, tspec, device, costs=None)` |
-| `registry.py` | `load_policy(name, device) -> (model, ckpt)` (ckpt has `trading`, `costs`, `management`, `shape`, `datasets[].spec`, `n_pos`), `check_n_pos`, `read_card`, `write_card`, `list_models` |
+| `registry.py` | `load_policy(name, device) -> (model, ckpt)` (ckpt has `trading`, `costs`, `management`, `shape`, `datasets[].spec`, `n_pos`), `check_n_pos`, `read_card`, `write_card`, `list_models`, `do_nothing_label(card)` |
 | `metrics.py` | `wilson`, `max_drawdown`, `profit_factor`, `break_even_pips`, `cost_pips`, `block_bootstrap_ci`, `paired_diff_ci`, `daily_metrics`, `trade_metrics` |
-| `evaluate.py` | `evaluate_model(name, split, device) -> out_dir`, `compare_models(names, split)`, `_costs_text`, `_cost_lines`, `_break_even_lines` |
+| `evaluate.py` | `evaluate_model(name, split, device) -> out_dir`, `compare_models(names, split)`, `_costs_text`, `_cost_lines`, `_break_even_lines`, `_learning_text` |
 | `signal.py` | `run_signal(model, csv, position=None, …)`, `run_replay(model, csv, start, end, …)`, `MemDataset` (one in-memory series shaped like `TGDataset`) |
 | `plots.py` | `plot_training_curves`, `plot_equity`, `plot_r_hist`, `plot_monthly`, `plot_realization`, `plot_pieces`, `plot_trade` (reference palette: blue model, orange textbook, aqua random) |
 | `cli.py` | `main(argv)`; every user error is a `TGPTError` → `error: …`, exit 1 |
@@ -489,7 +520,9 @@ prototype before the design was committed, and again after implementation.
   - **The selected checkpoint still trades.** The card says "did not beat doing nothing on validation" (best at
     iteration 150), but nothing forces it to stand aside (§10).
 - **Smoke:** `syn_firm_bar` now runs with costs on (spread 0.5 pips, $2.5/lot). Its report header shows
-  "commission 2.5 USD per lot per side".
+  "commission 2.5 USD per lot per side". `syn_flex_bracket` learns with doing nothing punished (Addition 2).
+- **Addition 2's practice runs** (punishment levels, fade vs stay, costs on and off) are in
+  `docs/DESIGN_do_nothing.md` §9.
 
 **Earlier figures (session 1, measured on that session's code).**
 - **Planted edge:**
@@ -512,6 +545,8 @@ prototype before the design was committed, and again after implementation.
   datasets. Checkpoints store the feature version; `TGDataset` refuses a mismatch.
 - **Position inputs.** `N_POS` (21, including the cost input) is stored in checkpoints as `n_pos`. Changing the
   position inputs means retraining every model; older checkpoints are refused.
+- **The do-nothing punishment is a learning signal only.** It changes PPO rewards and nothing else. The validation
+  score that picks checkpoints, early stopping, reports, `compare`, signals and replays use real profit.
 - **An addition that is off by default must not change existing results.**
   - A new layer must not draw random numbers when it is created. `nn.Linear` always does, in its constructor,
     even if you zero it afterwards. So do not add inputs to an existing layer; use a zero-created parameter
@@ -548,6 +583,9 @@ prototype before the design was committed, and again after implementation.
   - A sturdier test (several seeds, or more iterations) is a possible follow-up. It would cost slow-suite time.
 - **PPO only exercised at the tiny preset on synthetic data.** It is noisy early on. `small`/`base` and real data
   are untried, and hyperparameters are untuned for real data.
+- **The do-nothing punishment was tried on synthetic data only**, with few training runs (three random starts for
+  `free` and the default level, one for each other setting; `docs/DESIGN_do_nothing.md` §9). There it did not make
+  learning more reliable. Its default level is a starting point, not a tuned value.
 - **Firm candidates are permissive by design.** There are ~26 chain events per day per side on synthetic data,
   because MSS of orders 1–3 and FVGs of any size count; the model learns to filter.
   - Stricter "firm" knobs: `trading.firm_windows` and `trading.firm_bias_rules` (model YAML).
@@ -579,18 +617,18 @@ prototype before the design was committed, and again after implementation.
   gapped partial stop, the calendar-based end of day, piece presence over all bars, the bracket signal needing
   `event: true`, and HistData `raw_interval` 1m. It also points to Addition 1.
 
-## 11. Starting the next piece of work (the user's second addition)
+## 11. Starting the next piece of work
 
 ### 11.1 First reply after the compaction
 1. **Read this file in full,** and check `git status` and `git ls-remote origin claude/clever-franklin-vm7a6c`
    against `git rev-parse HEAD`.
 2. **Reinstall if `import trading_gpt_v0` fails.**
-3. **Give a short plain-English summary,** then **ask what the second addition is** and what outcome it should
-   support. Use AskUserQuestion only when there are real options to choose between. Expect a rich answer, and fold
-   it in.
+3. **Give a short plain-English summary,** then **ask what they want next** and what outcome it should support.
+   Use AskUserQuestion only when there are real options to choose between. Expect a rich answer, and fold it in.
 
 ### 11.2 Design
-- Write `trading_gpt_v0/docs/DESIGN_<feature>.md`, using the same structure as `DESIGN_lot_commission.md`:
+- Write `trading_gpt_v0/docs/DESIGN_<feature>.md`, using the same structure as `DESIGN_lot_commission.md` and
+  `DESIGN_do_nothing.md`:
   - **status and how it was tested**
   - **§A, the mechanical procedure:** patches, the `git status` file list per milestone, exact test counts and
     commit messages, the hand-edit fallback, the slow suite, and what to tell the user
@@ -610,7 +648,7 @@ prototype before the design was committed, and again after implementation.
 3. **Apply milestone k,** then `git add -A && git diff --cached > Lk.patch` and commit. Repeat for each milestone.
 4. **Test every intermediate state:**
    - run `git worktree add` on each commit, then `PYTHONPATH=<tree>/src python -m pytest`
-   - record the exact counts (Addition 1: 52 → 60 → 62)
+   - record the exact counts (Addition 1: 52 → 60 → 62; Addition 2: 62 → 68)
 5. **Run the cheap checks before the expensive one:**
    - a small train → evaluate → replay → signal run with the feature on
    - a bit-for-bit comparison against the old code when claiming "off by default = unchanged"
@@ -643,7 +681,7 @@ expectations.
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest                                         # 62 fast tests, ~25 s
+python -m pytest                                         # 68 fast tests, ~25 s
 python -m pytest -m slow -q --basetemp=/tmp/tgpt_slow > /tmp/tgpt_slow.log 2>&1; echo "exit $?" >> /tmp/tgpt_slow.log
                                                          # 5 end-to-end tests, ~50 min: run_in_background
 python -m pytest tests/test_tg_env.py::test_partial_stop_and_hard_ceiling   # one test
@@ -662,6 +700,8 @@ tgpt new-model --name x --datasets "synthetic_fx:1" --preset tiny --shape flexib
 
 # costs: in a model or dataset YAML (no rebuild needed), e.g.
 #   costs: {spread_pips: 0.8, slippage_pips: 0.2, commission_per_lot: 2.5}
+# doing nothing punished while learning, in a model YAML (or new-model --do-nothing punished):
+#   training: {do_nothing: punished, do_nothing_punishment: 0.05, do_nothing_fade: true}
 
 # real data (user's machine): HistData EUR/USD M1 files in data/import/histdata/
 tgpt pipeline --model eurusd_firm_bracket,eurusd_firm_bar,eurusd_firm_mixed --final

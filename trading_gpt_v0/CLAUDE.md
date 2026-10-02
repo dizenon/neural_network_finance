@@ -52,6 +52,8 @@ via `backtest.NeuralPolicy`, `baselines.Textbook/RandomTrader/DoNothing`) → `t
 - An addition that is off by default must not change existing results. New layers must not draw random numbers
   when created (`nn.Linear` does; use a zero-created parameter registered last, like `policy.ZeroLinear`). Prove
   it with a small bit-for-bit training comparison before running the slow suite.
+- The do-nothing punishment (`training.do_nothing`, `docs/DESIGN_do_nothing.md`) is a learning signal only: never let
+  it into the validation score, reports, `compare` or signals.
 - Every design must say not just what to do but exactly how to implement it, leaving no room for ambiguity: the
   user lowers the reasoning effort for implementation, and a lower-effort model may deviate or guess badly at any
   gap. So designs ship tested per-milestone patches (`docs/patches/`) and a mechanical §A procedure; see HANDOFF

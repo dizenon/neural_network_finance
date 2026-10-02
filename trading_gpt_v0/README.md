@@ -39,7 +39,7 @@ The full technical design is in [`docs/DESIGN.md`](docs/DESIGN.md).
    *cautious-growth* score: a loss hurts more than an equal gain helps, so it learns to bet bigger only when more
    confident. The `caution` setting controls how strongly.
 
-## The two switches you choose per model
+## The three switches you choose per model
 
 **Shape** (`shape:`)
 - `firm`: it may only enter where all pieces are present (session, bias, sweep, structure shift, gap), each read in
@@ -52,6 +52,28 @@ The full technical design is in [`docs/DESIGN.md`](docs/DESIGN.md).
   new stop and target.
 - `mixed`: on every candle it may hold, close a part, set or move a stop and target, or remove them — switching
   between the two styles whenever it likes.
+
+**Doing nothing while learning** (`do_nothing:` under `training:`)
+- `free` (the default): while it learns, a day without a trade scores 0, exactly as in a real account.
+- `punished`: while it learns, a day on which it had a chance to trade but opened no trade costs a small
+  punishment. This keeps it trying trades early in learning, instead of giving up before it has found what works.
+  Only trades that actually open count, and a day without any chance to trade is never punished.
+  - `do_nothing_punishment` is the size, in % of your starting capital K per idle day (default 0.05). It is
+    the most the model may give up on average per day to avoid sitting out.
+  - `do_nothing_fade: true` (the default) shrinks the punishment to zero halfway through learning. The second half
+    is free, so the model can drop trades it only took to avoid the punishment, and the finished model trades only
+    where it expects real profit. With `false` it stays: the model keeps an urge to trade and may take trades
+    expected to lose up to the punishment per day.
+- The punishment exists only while learning. Choosing the best model, the report and signals use real profit.
+- When to try it: the training log `models/<model>/train_log.csv` has a column `train_idle_share`, the share of
+  training days on which the model could have traded but did not. If it climbs towards 1 early while the
+  validation result stays near 0, the model gave up on trading. Train a copy with `do_nothing: punished` and
+  compare the two with `tgpt compare`. Otherwise keep `free`: on practice data the punishment did not make learning
+  more reliable (`docs/DESIGN_do_nothing.md` §9).
+
+```yaml
+training: {do_nothing: punished, do_nothing_punishment: 0.05, do_nothing_fade: true}
+```
 
 **Safety built in:** size is the % of your starting capital K you would lose if the first stop is hit (0.25–2%, its
 choice); no trade can lose more than 1.5× its planned risk (plus gaps); a 3% daily loss stops trading for the day;
@@ -127,6 +149,7 @@ Open `models/<model>/eval/test/report.md`. It says, in plain sentences:
 - its worst drop from a peak
 - the break-even cost
 - with costs on: the result before costs, what the costs took and the cost per round trip
+- how doing nothing was treated while it learned (free or punished)
 - **how it realised the shape**: its favourite entry, stop, target, window and swept pool, and which shape pieces
   were present in its trades
 
@@ -147,6 +170,8 @@ tgpt pipeline --model gbpusd_flex_mixed
 - **Index futures:** in the dataset YAML set `calendar: {day_start: "18:00", day_end: "17:00"}` and adjust
   `windows:` (e.g. `ny_am_kz: ["08:30", "11:00"]`).
 - **Model sizes:** `tiny` (tests), `small` (default, CPU), `base` (GPU).
+- **Punishing doing nothing while it learns:** add `--do-nothing punished` to `new-model` (see "Doing nothing while
+  learning" above). `tgpt compare` shows which models learned that way.
 
 ## Costs
 
