@@ -16,8 +16,9 @@ Then read `docs/DESIGN.md` (the exact specification) and `README.md` (the user-f
 - **Tests:** all green. 52 fast tests (`pytest`, ~10 s) and 4 slow end-to-end tests (`pytest -m slow`, ~2 min).
 - **Only verified on synthetic data.** The cloud sandbox blocks the market-data hosts (HTTP 403 from the egress
   proxy). No real-market model has been trained yet.
-- **The user's next goal:** design *another thing on top of MarketGPT*. **What it is has not been said yet.**
-  Ask them. Do not assume.
+- **Update (2026-10-02):** the "next thing" became **trading_gpt_v0**, a separate trading-signal model in the
+  folder `trading_gpt_v0/`. It is designed, built and tested. The user's current goal is an *addition to
+  trading_gpt_v0*; read `trading_gpt_v0/docs/HANDOFF.md` for that work. The rest of this file is about MarketGPT.
 
 ## 2. The user: how to work with them
 

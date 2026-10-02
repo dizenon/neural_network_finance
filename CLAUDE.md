@@ -2,7 +2,10 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-**Start here:** read `docs/HANDOFF.md` before replying to the user. It covers:
+**Current focus (as of 2026-10-02): `trading_gpt_v0/`.** The user wants an addition to trading_gpt_v0. Read
+`trading_gpt_v0/docs/HANDOFF.md` first.
+
+**For MarketGPT work, start here:** read `docs/HANDOFF.md` before replying to the user. It covers:
 - where the project stands and what the user wants next
 - how to work with this user: non-technical, plain English, design-first, then lower-effort implementation
 - the public API, the invariants and the known limitations

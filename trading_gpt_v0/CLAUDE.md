@@ -2,6 +2,11 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this folder.
 
+**Start here:** read `docs/HANDOFF.md` (this folder) before replying to the user. It has where the project stands,
+the conversation history and decisions, how to work with this user, the public API, results, invariants, known
+gaps and how to start the next piece of work. The user's strategy is in `docs/reference_price_action.md`
+(Rule-Set A, lines 113–119).
+
 `trading_gpt_v0/` is a **separate project** from MarketGPT (the repo root). It never imports `marketgpt`; useful
 MarketGPT code was ported with an `# Adapted from marketgpt/...` comment. `docs/DESIGN.md` is the exact
 specification (its §0 "Status" lists deviations); `README.md` is the user-facing guide. The user is non-technical:
