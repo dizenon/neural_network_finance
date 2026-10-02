@@ -1,0 +1,4 @@
+name: synthetic_noedge
+source: synthetic
+synthetic: {n_series: 4, n_days: 520, start: "2021-01-04", seed: 1, plant: {enabled: false}}
+split: {train_end: "2022-03-31", val_end: "2022-08-31"}

@@ -1,0 +1,10 @@
+name: eurusd_5m
+source: csv
+csv_dir: data/import/histdata
+csv_format: histdata
+symbol_regex: "DAT_ASCII_(EURUSD)_M1"
+raw_interval: 1m
+interval: 5m
+universe: configs/universes/fx_majors.csv
+start: "2010-01-01"
+split: {train_end: "2019-12-31", val_end: "2022-12-31"}

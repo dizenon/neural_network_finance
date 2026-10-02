@@ -1,0 +1,7 @@
+name: crypto_5m
+source: binance
+interval: 5m
+universe: configs/universes/crypto_5m.csv
+start: "2019-01-01"
+calendar: {session_tz: America/New_York, day_start: "17:00", day_end: "17:00", trading_weekdays: [0, 1, 2, 3, 4, 5, 6]}
+split: {train_end: "2022-12-31", val_end: "2023-12-31"}

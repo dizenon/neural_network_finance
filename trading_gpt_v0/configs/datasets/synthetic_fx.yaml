@@ -1,0 +1,5 @@
+name: synthetic_fx
+source: synthetic
+synthetic: {n_series: 4, n_days: 520, start: "2021-01-04", seed: 0,
+            plant: {enabled: true, strength: 0.3, pool: london, window: ["07:00", "10:00"], horizon: 36}}
+split: {train_end: "2022-03-31", val_end: "2022-08-31"}
