@@ -88,6 +88,8 @@ the text below, all deliberate:
 - **`signal` for `bracket` models with a position** makes a management decision only when the position file has
   `"event": true`, matching how the environment asks for bracket decisions.
 - **`raw_interval`** defaults to `1m` for HistData files.
+- **Addition 1 (2026-10): commission per lot, and a cost input for the model.** See `docs/DESIGN_lot_commission.md`,
+  which overrides §5.2 (costs), §9.1, §9.7, §9.11, §9.12, §10 (trunk), §12.5 and §13.4 where they differ.
 
 ---
 
@@ -271,7 +273,7 @@ Loading is strict: unknown keys raise `TGPTError` listing them. `name` must equa
 | start / end | str / null | `2000-01-01` / null | import filter (dates, UTC) |
 | split | dict | required | `{train_end, val_end, holdout_mod: 0}`; val_end > train_end |
 | max_missing_frac | float | 0.2 | days with more forward-filled bars than this are not used as episodes |
-| costs | dict | `{spread_pips: 0.0, spread_from_data: false, slippage_pips: 0.0, commission_rate: 0.0}` | §9.7 |
+| costs | dict | `{spread_pips: 0.0, spread_from_data: false, slippage_pips: 0.0, commission_rate: 0.0, commission_per_lot: 0.0, commission_currency: USD, commission_fx: {}}` | §9.7; read from the YAML at training time (no rebuild) |
 | synthetic | dict/null | §6.3c defaults | source=synthetic only |
 
 ### 5.3 Model spec — `configs/models/<name>.yaml` → `ModelSpec`
@@ -817,9 +819,9 @@ All three are NaN if `t+h` is past the end of the series.
 - **A close of fraction g** (of the initial units) at raw price y:
   - `y_eff = y − side·(half + slip_out)`, with `slip_out = slippage` for stop/hard/market/flatten exits and 0
     for take-profit fills
-  - `realized += q·g·side·(y_eff − e) − commission_rate·y·q·g`
+  - `realized += q·g·side·(y_eff − e) − fee(y, q·g)`, and the entry fill subtracts `fee(fill, q)`, where
+    `fee(y, u) = u·((commission_rate + lot_comm_rate)·y + lot_comm_unit)` (DESIGN_lot_commission §3)
   - `φ −= g`, where φ is the open fraction (starts at 1)
-  - The entry commission `commission_rate·fill·q` is subtracted from `realized` at the fill.
 - **Open P&L** at price C: `q·φ·side·(C − e)`.
 - **Trade R** = `(realized + open P&L)/f_eff`.
 - **Gross P&L** (for the break-even cost) is the same computation with zero costs. It is tracked in parallel.
@@ -981,6 +983,9 @@ exists and `H_j ≥ TP`: fill the TP at TP for `tpfrac` of φ. The TP is consume
 - `slippage = slippage_pips·pip_size`.
 - `commission_rate` is a fraction of notional per fill.
 - All are 0 by default. A model spec `costs` dict overrides the dataset's.
+- `commission_per_lot` is money per lot per fill in `commission_currency`, converted to the price currency by
+  `lot_commission_terms` (DESIGN_lot_commission §3.2).
+- Dataset costs are read from the dataset YAML when training starts; a `-final` model reuses its parent's costs.
 
 ### 9.8 Day limits and end of day (after B/C of each bar j)
 - **Daily loss limit.** If the mark-to-market day P&L `P_j ≤ −daily_loss_limit/100`:
@@ -1019,7 +1024,7 @@ exists and `H_j ≥ TP`: fill the TP at TP for `tpfrac` of φ. The TP is consume
 - **Management:** `mtype[6]` (§9.5), `msl[8]`, `mslfrac[2]`, `mtp[8]`, `mtpfrac[3]`.
 - For kinds where they are unused, masks are all-true placeholders.
 
-### 9.11 Position features (20, head input)
+### 9.11 Position features (21, head input)
 
 | # | feature | definition |
 |---|---|---|
@@ -1043,6 +1048,7 @@ exists and `H_j ≥ TP`: fill the TP at TP for `tpfrac` of φ. The TP is consume
 | 18 | `size_norm` | `100·f_eff/max(size_menu)` |
 | 19 | `cand_up` | |
 | 20 | `cand_dn` | |
+| 21 | `cost_atr` | (spread + 2·slippage + 2·commission per unit at C)/a, clipped to [0, 5]; 0 with costs off |
 
 Fields that do not apply are 0.
 
@@ -1054,7 +1060,7 @@ Fields that do not apply are 0.
 | choices | `entry_item`, `size_pct`, `f_eff_pct`, `sl_item`, `slfrac`, `tp_item`, `tpfrac`, `mode` |
 | prices | `fill`, `e`, `d0` |
 | exits | `exits` (JSON list of `{bar, price, frac, reason ∈ sl/tp/hard/market/daily_limit/day_end}`) |
-| result | `R`, `pnl_pct` (100·P&L), `gross_pnl_pct`, `q`, `hold_bars` |
+| result | `R`, `pnl_pct` (100·P&L), `gross_pnl_pct`, `commission_pct`, `q`, `hold_bars` |
 | pieces at the decision bar | `in_window` (any of the 6), `windows` (names), `bias_any`, `sweep`, `sweep_kinds`, `mss` (last MSS within 24 bars on the side), `fvg` (nearest FVG ok on the side), `chain_stage`, `firm_candidate` |
 
 ## 10. Policy network (`policy.py`)
@@ -1065,7 +1071,8 @@ Fields that do not apply are 0.
   0..T−1) → `ln_f` → `h[B,T,d]`.
 - Weight init as in MarketGPT: N(0, 0.02); `attn.proj`/`mlp.2` use 0.02/√(2·n_layer); zero biases.
 
-**Trunk.** `z = GELU(Lin(dh,dh)(GELU(Lin(d+20+36, dh)(cat[h_t, pos, lv]))))`.
+**Trunk.** `z = GELU(Lin(dh,dh)(GELU(Lin(d+20+36, dh)(cat[h_t, pos[:20], lv]) + cost_in(pos[20]))))`, where
+`cost_in` is a `ZeroLinear(1, dh)`: weight created as zeros, created last (DESIGN_lot_commission §4).
 
 **Heads** (Linear on z unless noted; side `s ∈ {long, short}` has its own copy):
 
@@ -1233,13 +1240,14 @@ For `it` in 0..iters−1:
 
 ### 12.5 Checkpoints and card
 - **`best.pt`** contains:
-  - `model_state`, `arch`, `model_spec`, `trading` (resolved), `costs` (resolved per dataset)
+  - `model_state`, `arch`, `model_spec`, `trading` (resolved), `costs` (resolved per dataset), `n_pos`
   - `feature_version`, `feature_names`, `detector`
   - `datasets`: `[{name, weight, spec (full dict), symbols: {symbol: [asset_class, pip_size, lot_size]}}]`
   - `iter`, `best_val_utility`
 - **`last.pt`** has the same, plus `optimizer_state`, `stage`, `stage_step`, `bad`, `best`, `best_iter`,
   `np_rng_state` and `torch_rng_state`.
 - **`--resume`** continues from the saved stage and step.
+- Loading a checkpoint whose `n_pos` differs from `N_POS` raises `TGPTError` (retrain).
 - Load with `weights_only=False`: local, trusted files only.
 - **After training:**
   1. Reload `best.pt`.
@@ -1345,6 +1353,10 @@ Required sentences, per dataset/group:
 - *"Its worst drop from a peak was {dd:.1f}% of capital."*
 - *"Costs used: {costs}. The average trade earned {be:.2f} pips before costs, so a round-trip cost above
   {be:.2f} pips would erase the profit."*
+- When the average trade lost money before costs: *"Even before costs the average trade lost {x:.2f} pips, so there
+  was no profit for costs to erase."*
+- With costs on and at least one trade: *"Before costs the model made {gross:+.1f}%; costs took {cost:.1f}% of
+  capital, of which commission {comm:.1f}%. A round trip cost {c:.2f} pips on average (commission {m:.2f} pips)."*
 - **Realisation:** *"Most used entry: {item} ({p}%). Most used stop: … Most used target: … Most traded window: …
   Most swept pool: …"*
 - **Flexible only:** a table of piece presence (trades vs all opportunities), plus the sentence *"Pieces the model

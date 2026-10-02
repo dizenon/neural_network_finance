@@ -126,6 +126,7 @@ Open `models/<model>/eval/test/report.md`. It says, in plain sentences:
 - how it did against the textbook Rule-Set A, 20 random traders and doing nothing
 - its worst drop from a peak
 - the break-even cost
+- with costs on: the result before costs, what the costs took and the cost per round trip
 - **how it realised the shape**: its favourite entry, stop, target, window and swept pool, and which shape pieces
   were present in its trades
 
@@ -149,13 +150,33 @@ tgpt pipeline --model gbpusd_flex_mixed
 
 ## Costs
 
-Add to a dataset or model YAML:
+Costs are switched off by default. To switch them on, add a `costs:` line to a model YAML (it then applies to all
+its datasets) or to a dataset YAML (no rebuild needed):
 
 ```yaml
-costs: {spread_pips: 0.8, slippage_pips: 0.2, commission_rate: 0.000035}
+costs: {spread_pips: 0.8, slippage_pips: 0.2, commission_per_lot: 2.5}
 ```
 
-Or use `spread_from_data: true` when your file has a spread column (MetaTrader exports do).
+- `spread_pips`: the bid-ask spread; half is paid when a trade opens and half when it closes. Or set
+  `spread_from_data: true` when your file has a spread column (MetaTrader exports do).
+- `slippage_pips`: extra price lost on market orders and stops (not on limit entries or targets).
+- `commission_per_lot`: money per lot, charged **each time an order fills**: when the trade opens and again when it
+  closes (a partial close pays its share). So `2.5` costs 5 per lot for a full round trip; if your broker quotes
+  the round trip, enter half of it. A lot is 100,000 units of the first currency for forex (the `lot_size` column
+  of the universe file).
+- `commission_rate`: a commission as a share of the trade's value, per fill (`0.000035` = 3.50 per 100,000
+  traded). Both kinds of commission can be on together.
+- `commission_currency` (default `USD`): the currency of `commission_per_lot`, normally your account currency.
+  Pairs priced in it (EUR/USD) use the amount as it is; pairs that start with it (USD/JPY) are converted with the
+  pair's own price. For crosses such as EUR/JPY with a dollar commission, add an approximate rate,
+  `commission_fx: {JPY: 150}` (yen per dollar); the tool tells you when one is missing.
+
+On EUR/USD, 2.5 dollars per lot is 0.25 pips each way, 0.5 pips for a round trip.
+
+The model **sees** the costs: on every candle it gets the cost of a round trip compared with the candle size, so it
+can learn to trade less when costs bite. Train with the costs you expect to pay; a model is always evaluated with
+the costs it was trained with. The report then shows the result before costs, how much the costs took (and how
+much of that was commission), and the cost of a round trip in pips next to the break-even cost.
 
 ## All commands
 
@@ -192,5 +213,6 @@ mode run end to end.
 - No news calendar; no portfolio risk across instruments.
 - Profit is computed in the instrument's quote currency (conversion ignored for intraday holds).
 - Live signals rely on you keeping the position file in sync with your broker.
+- Models trained before the cost input was added (Addition 1) must be retrained.
 
 _Backtests on past data. Not financial advice._

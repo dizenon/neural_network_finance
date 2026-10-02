@@ -1,7 +1,6 @@
 # Addition 1 — commission per lot, and the model sees costs
 
-**Status:** designed on 2026-10-02; **not implemented yet**. Implement it when the user says "implement", by
-following **§A exactly**.
+**Status:** implemented as milestones L1–L3. The patches in `docs/patches/` are kept as a record.
 
 **This document holds two things:**
 - **§A, the procedure.** It is mechanical: apply three ready patches, run the tests, commit and push.

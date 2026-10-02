@@ -47,6 +47,8 @@ via `backtest.NeuralPolicy`, `baselines.Textbook/RandomTrader/DoNothing`) → `t
   calibration ladder in DESIGN §16.
 - `tests/test_tg_causality.py` is the look-ahead guard: features at bar t must not change when later bars are removed.
 - Changing any feature formula or name requires bumping `FEATURE_VERSION` and rebuilding datasets.
+- The position inputs (`N_POS`, which includes the cost input) are stored in checkpoints as `n_pos`; changing them
+  means retraining every model (older checkpoints are refused).
 - Fill rules stay worst-case (stop before target inside a candle; limit fills at the limit price).
 - Do not import `marketgpt`.
 - Load the `dataviz` skill before writing chart code.
