@@ -76,6 +76,19 @@ It learns from **profit as its reward**. The deliverable is the signal model onl
 2. Commit it and push with `git push -u origin claude/clever-franklin-vm7a6c`.
 3. **Stop.** Milestones T1–T9 (§17) start when the user says go; the user lowers the reasoning effort for those.
 
+**Status (implementation).** Milestones T1–T9 are implemented, and fast and slow tests pass. Deviations from
+the text below, all deliberate:
+- **Mirror trick.** Bearish detectors are the bullish code run on negated prices (`detectors.run_side`), so every
+  rule is written once. The results are identical to the mirrored rules.
+- **Extra hard-stop check.** After a stop partially fills at a gapped open, the hard stop is also checked inside the
+  same candle. This is more conservative than §9.4 B.
+- **End of day.** It comes from the calendar day length (`DayData.n_grid`), not from the number of bars present, so
+  a live (partial) day still gets real decisions.
+- **Piece presence "across all opportunities"** (§13.3) is measured over all bars of the evaluated days, both sides.
+- **`signal` for `bracket` models with a position** makes a management decision only when the position file has
+  `"event": true`, matching how the environment asks for bracket decisions.
+- **`raw_interval`** defaults to `1m` for HistData files.
+
 ---
 
 ## 1. The idea in plain words

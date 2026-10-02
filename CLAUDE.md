@@ -9,6 +9,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `docs/DESIGN.md` is the exact specification; its §0 "Status" lists deviations. `README.md` is the user-facing guide.
 
+`trading_gpt_v0/` is a separate project; when working there, read `trading_gpt_v0/CLAUDE.md` and
+`trading_gpt_v0/docs/DESIGN.md`.
+
 ## Commands
 
 ```bash

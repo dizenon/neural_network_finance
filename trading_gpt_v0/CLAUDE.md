@@ -1,0 +1,48 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this folder.
+
+`trading_gpt_v0/` is a **separate project** from MarketGPT (the repo root). It never imports `marketgpt`; useful
+MarketGPT code was ported with an `# Adapted from marketgpt/...` comment. `docs/DESIGN.md` is the exact
+specification (its §0 "Status" lists deviations); `README.md` is the user-facing guide. The user is non-technical:
+plain English, design first, then lower-effort implementation; challenge them when you genuinely disagree.
+
+## Commands (run from `trading_gpt_v0/`)
+
+```bash
+pip install -e ".[dev]"
+python -m pytest                                   # fast tests (~30 s); slow tests excluded via addopts
+python -m pytest tests/test_tg_env.py::test_partial_stop_and_hard_ceiling   # one test
+python -m pytest -m slow                           # end-to-end on synthetic forex (~15 min)
+tgpt pipeline --model syn_firm_bracket             # sandbox smoke run (in a scratch dir with configs/ copied in)
+```
+
+Use `python -m pytest` (a bare `pytest` may belong to another interpreter). Market-data hosts are blocked in the
+cloud sandbox: verify with `synthetic_fx` (planted edge) and `synthetic_noedge`.
+
+## Architecture
+
+`sources/*` → `cleaning.prepare_bars` (regular trading-day grid, New York session clock) → `detectors.compute_shape`
+(sessions, pools, sweeps, MSS, FVG, chains) → `features.build_features` (145 features, 18 level columns, aux targets)
+→ `dataset` (day table, splits, sampler, windows) → `env.DayEnv` (one trading day) ← policies (`policy.TradingPolicy`
+via `backtest.NeuralPolicy`, `baselines.Textbook/RandomTrader/DoNothing`) → `train`/`ppo` → `evaluate`, `signal`.
+
+- **Every path is relative to the cwd**; tests use the `workdir` fixture.
+- **Bearish detection = bullish detection on negated prices** (`detectors.run_side`); `features.py` maps back.
+- **The market is exogenous:** features are precomputed once; the transformer encodes a whole day in one pass and a
+  small head combines it with the position state each bar. All envs in a batch step in lockstep (`backtest.run_days`).
+- **Actions** are a 13-int vector (`constants.ACTION_FIELDS`, −1 = inactive); the env supplies masks for every head.
+  `firm` vs `flexible` is only a mask; `bar`/`bracket`/`mixed` change which heads are active and when the env asks
+  for a decision.
+- **Money** is a fraction of K inside the env; reports use % of K.
+
+## Rules
+
+- Keep all tests green; never loosen a threshold or skip a test. If the planted-edge test fails, follow the
+  calibration ladder in DESIGN §16.
+- `tests/test_tg_causality.py` is the look-ahead guard: features at bar t must not change when later bars are removed.
+- Changing any feature formula or name requires bumping `FEATURE_VERSION` and rebuilding datasets.
+- Fill rules stay worst-case (stop before target inside a candle; limit fills at the limit price).
+- Do not import `marketgpt`.
+- Load the `dataviz` skill before writing chart code.
+- `data/`, `models/`, `runs/`, `signals/` and `*.pt` are git-ignored.
