@@ -17,8 +17,11 @@ Then read `docs/DESIGN.md` (the exact specification) and `README.md` (the user-f
 - **Only verified on synthetic data.** The cloud sandbox blocks the market-data hosts (HTTP 403 from the egress
   proxy). No real-market model has been trained yet.
 - **Update (2026-10-02):** the "next thing" became **trading_gpt_v0**, a separate trading-signal model in the
-  folder `trading_gpt_v0/`. It is designed, built and tested. The user's current goal is an *addition to
-  trading_gpt_v0*; read `trading_gpt_v0/docs/HANDOFF.md` for that work. The rest of this file is about MarketGPT.
+  folder `trading_gpt_v0/`. It is designed, built and tested, and its Addition 1 (commission per lot) is
+  implemented. The user's next goal is a second addition to trading_gpt_v0; read `trading_gpt_v0/docs/HANDOFF.md`
+  for that work. The rest of this file is about MarketGPT.
+- **Repo fix (commit `826f189`):** the ignore rule `models/` also matched `configs/models/`, so MarketGPT's 4 model
+  configs (e.g. `synthetic_tiny.yaml`) had never been committed. The rule is now `/models/` and they are tracked.
 
 ## 2. The user: how to work with them
 

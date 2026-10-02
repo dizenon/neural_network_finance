@@ -18,7 +18,7 @@ plain English, design first, then lower-effort implementation; challenge them wh
 pip install -e ".[dev]"
 python -m pytest                                   # fast tests (~30 s); slow tests excluded via addopts
 python -m pytest tests/test_tg_env.py::test_partial_stop_and_hard_ceiling   # one test
-python -m pytest -m slow                           # end-to-end on synthetic forex (~45 min)
+python -m pytest -m slow                           # end-to-end on synthetic forex (~50 min; run in background)
 tgpt pipeline --model syn_firm_bracket             # sandbox smoke run (in a scratch dir with configs/ copied in)
 ```
 
@@ -49,6 +49,11 @@ via `backtest.NeuralPolicy`, `baselines.Textbook/RandomTrader/DoNothing`) → `t
 - Changing any feature formula or name requires bumping `FEATURE_VERSION` and rebuilding datasets.
 - The position inputs (`N_POS`, which includes the cost input) are stored in checkpoints as `n_pos`; changing them
   means retraining every model (older checkpoints are refused).
+- An addition that is off by default must not change existing results. New layers must not draw random numbers
+  when created (`nn.Linear` does; use a zero-created parameter registered last, like `policy.ZeroLinear`). Prove
+  it with a small bit-for-bit training comparison before running the slow suite.
+- Designs for this user ship tested per-milestone patches (`docs/patches/`) and a mechanical §A procedure; see
+  HANDOFF §11.3.
 - Fill rules stay worst-case (stop before target inside a candle; limit fills at the limit price).
 - Do not import `marketgpt`.
 - Load the `dataviz` skill before writing chart code.
