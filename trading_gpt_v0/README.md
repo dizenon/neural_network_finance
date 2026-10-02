@@ -178,7 +178,7 @@ Or use `spread_from_data: true` when your file has a spread column (MetaTrader e
 ```bash
 pip install -e ".[dev]"
 python -m pytest            # fast tests (~30 s)
-python -m pytest -m slow    # trains on synthetic forex with a hidden pattern (~15 min)
+python -m pytest -m slow    # trains on synthetic forex with a hidden pattern (~45 min)
 ```
 
 The slow tests check that the model **finds a hidden pattern** planted in synthetic data, that it **finds no profit

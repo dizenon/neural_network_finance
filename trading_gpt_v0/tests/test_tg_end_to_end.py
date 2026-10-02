@@ -1,4 +1,4 @@
-"""End-to-end checks on synthetic forex data. Run with `python -m pytest -m slow` (~15 min on 4 CPUs)."""
+"""End-to-end checks on synthetic forex data. Run with `python -m pytest -m slow` (~45 min on 4 CPUs)."""
 
 import json
 import shutil

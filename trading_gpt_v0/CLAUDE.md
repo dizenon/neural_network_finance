@@ -13,7 +13,7 @@ plain English, design first, then lower-effort implementation; challenge them wh
 pip install -e ".[dev]"
 python -m pytest                                   # fast tests (~30 s); slow tests excluded via addopts
 python -m pytest tests/test_tg_env.py::test_partial_stop_and_hard_ceiling   # one test
-python -m pytest -m slow                           # end-to-end on synthetic forex (~15 min)
+python -m pytest -m slow                           # end-to-end on synthetic forex (~45 min)
 tgpt pipeline --model syn_firm_bracket             # sandbox smoke run (in a scratch dir with configs/ copied in)
 ```
 
