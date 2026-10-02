@@ -48,6 +48,23 @@ def break_even_pips(trades: list, pip_of: dict) -> dict:
     return out
 
 
+def cost_pips(trades: list, pip_of: dict) -> tuple[dict, dict]:
+    """Per series: the round-trip cost actually paid per unit, in pips: (all costs, commission alone).
+
+    Same convention as break_even_pips: the sum over the trades divided by sum(q)."""
+    allc, comm = {}, {}
+    df = pd.DataFrame(trades)
+    if df.empty:
+        return allc, comm
+    for sym, g in df.groupby("symbol"):
+        q = g["q"].sum()
+        if q > 0:
+            pip = pip_of.get(sym, 0.0001)
+            allc[sym] = float(((g["gross_pnl_pct"] - g["pnl_pct"]).sum() / 100) / q / pip)
+            comm[sym] = float((g["commission_pct"].sum() / 100) / q / pip)
+    return allc, comm
+
+
 def block_bootstrap_ci(daily: pd.DataFrame, col: str = "pnl_pct", block: int = 5, n: int = 2000, seed: int = 0):
     """95% range of the pooled mean daily value; blocks of consecutive days within each series."""
     groups = [g[col].to_numpy() for _, g in daily.sort_values("label").groupby(["dataset", "series"])]

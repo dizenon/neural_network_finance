@@ -54,6 +54,8 @@ def test_smoke_all_styles(built, model):
     out = built / f"models/{model}/eval/test"
     for f in ("report.md", "metrics.json", "trades.csv", "daily.csv", "equity.png"):
         assert (out / f).exists(), f
+    if model == "syn_firm_bar":  # this smoke model trades with costs switched on
+        assert "commission 2.5 USD per lot per side" in (out / "report.md").read_text()
     raw = pd.read_csv(built / "data/raw/synthetic_fx/SYN000.csv")
     recent = built / "SYN000.csv"
     raw.iloc[-288 * 8 - 100:-100].to_csv(recent, index=False)  # ends mid-day, so a signal is due

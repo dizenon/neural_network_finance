@@ -6,6 +6,7 @@ marketgpt/train.py.
 
 from __future__ import annotations
 
+import copy
 import csv
 import datetime as dt
 import logging
@@ -25,6 +26,7 @@ from .config import (
     ArchSpec,
     ModelSpec,
     TradingSpec,
+    dataset_costs,
     load_model_spec,
     model_spec_from_dict,
     resolve_arch,
@@ -34,6 +36,7 @@ from .config import (
 )
 from .constants import FEATURE_VERSION, N_POS, TGPTError
 from .dataset import DaySampler, load_dataset, val_subset
+from .env import check_lot_commission
 from .features import FEATURE_NAMES
 from .policy import TradingPolicy
 from .ppo import bc_step, collect_demos, pretrain_step, ppo_update, rollout
@@ -117,13 +120,17 @@ def load_datasets(spec: ModelSpec):
 class Context:
     """Everything a training run needs, resolved once."""
 
-    def __init__(self, spec: ModelSpec, tspec, device):
+    def __init__(self, spec: ModelSpec, tspec, device, costs: list | None = None):
         self.spec, self.tspec = spec, tspec
         self.datasets = load_datasets(spec)
         self.weights = [r.weight for r in spec.datasets]
         self.arch = resolve_arch(spec, self.datasets[0].spec.interval)
         self.trading = resolve_trading(spec)
-        self.costs = [resolve_costs(spec, ds.spec) for ds in self.datasets]
+        if costs is not None:  # a final model reuses its parent's costs
+            self.costs = copy.deepcopy(costs)
+        else:
+            self.costs = [resolve_costs(spec, dataset_costs(ds.name, ds.spec.costs)) for ds in self.datasets]
+        check_lot_commission(self.datasets, self.costs)
         self.dev = resolve_device(device or tspec.device)
         self.style, self.shape = spec.management, spec.shape
 
@@ -359,7 +366,7 @@ def _train_final(parent: str, resume: bool, overwrite: bool, device) -> str:
     tspec = resolve_train(spec)
     name = f"{parent}-final"
     spec = replace(spec, name=name, init_from=None)
-    ctx = Context(spec, tspec, device)
+    ctx = Context(spec, tspec, device, costs=pck["costs"])
     out = _prepare_dir(name, resume, overwrite)
     _run(ctx, name, out, resume, splits=(0, 1), validate=False,
          fixed_iters=max(1, int(card["training"]["best_iter"])), parent=parent)

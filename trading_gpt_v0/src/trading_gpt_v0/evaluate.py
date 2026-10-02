@@ -16,8 +16,9 @@ from .baselines import RandomTrader, Textbook
 from .config import TradingSpec, model_spec_from_dict
 from .constants import TGPTError, WINDOW_NAMES
 from .dataset import load_dataset
+from .env import check_lot_commission
 from .features import FI
-from .metrics import block_bootstrap_ci, break_even_pips, daily_metrics, paired_diff_ci, trade_metrics
+from .metrics import block_bootstrap_ci, break_even_pips, cost_pips, daily_metrics, paired_diff_ci, trade_metrics
 from .plots import plot_equity, plot_monthly, plot_pieces, plot_r_hist, plot_realization, plot_trade
 from .registry import load_policy, model_dir, read_card, write_card
 from .train import resolve_device
@@ -90,6 +91,7 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
     style, shape = ckpt["management"], ckpt["shape"]
     datasets = [load_dataset(r.name) for r in spec.datasets]
     costs = ckpt["costs"]
+    check_lot_commission(datasets, costs)
     out = model_dir(name) / "eval" / split
     out.mkdir(parents=True, exist_ok=True)
     metrics, card_eval, report = {}, {}, [f"# trading_gpt_v0 report — {name} — {split} years\n",
@@ -114,7 +116,7 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
             card_eval[ds.name][group].update(textbook_total_pnl_pct=m["textbook"]["total_pnl_pct"],
                                              random_percentile=m["random_percentile"],
                                              break_even_pips=m["break_even_pips_median"])
-            report += _report_block(ds.name, group, res, trading)
+            report += _report_block(ds.name, group, res, trading, _costs_on(costs[di]))
             all_daily.append(res["daily"].assign(group=group))
             all_trades += [dict(t, group=group) for t in res["trades"]]
             if group == "seen" and di == 0:
@@ -150,6 +152,33 @@ def _costs_text(costs) -> str:
     return ", ".join(parts)
 
 
+def _break_even_lines(be: float) -> list[str]:
+    if not np.isfinite(be):
+        return []
+    if be > 0:
+        return [f"The average trade earned {be:.2f} pips before costs, so a round-trip cost above {be:.2f} pips "
+                f"would erase the profit.\n"]
+    return [f"Even before costs the average trade lost {-be:.2f} pips, so there was no profit for costs to erase.\n"]
+
+
+def _median(d: dict) -> float:
+    return float(np.median(list(d.values()))) if d else float("nan")
+
+
+def _cost_lines(m: dict) -> list[str]:
+    """Result before costs, what the costs took and the cost per round trip (only when the model traded)."""
+    mm = m["model"]
+    if not mm["n_trades"]:
+        return []
+    gross, net, comm = m["gross_total_pnl_pct"], mm["total_pnl_pct"], m["commission_total_pct"]
+    line = (f"Before costs the model made {gross:+.1f}%; costs took {gross - net:.1f}% of capital, of which "
+            f"commission {comm:.1f}%.")
+    if np.isfinite(m["cost_pips_median"]):
+        line += (f" A round trip cost {m['cost_pips_median']:.2f} pips on average (commission "
+                 f"{m['commission_pips_median']:.2f} pips).")
+    return [line + "\n"]
+
+
 def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, ds) -> dict:
     run = lambda pol: run_days(pol, datasets, picks, trading, style, shape, costs)  # noqa: E731
     mres = run(NeuralPolicy(model, style, dev))
@@ -171,12 +200,17 @@ def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, d
     dlo, dhi = paired_diff_ci(daily, tdaily)
     pip_of = {s["symbol"]: s["pip_size"] for s in ds.series}
     be = break_even_pips(trades, pip_of)
+    cp, mp = cost_pips(trades, pip_of)
     mm = dict(daily_metrics(daily), **trade_metrics(trades, len(daily)), ci_lo=lo, ci_hi=hi)
     tm = dict(daily_metrics(tdaily), **trade_metrics(ttrades, len(tdaily)))
     metrics = dict(model=mm, textbook=tm, random_median_total_pnl_pct=float(np.median(rnd_totals)),
                    random_totals=rnd_totals, random_percentile=float(np.mean(np.array(rnd_totals) < total)),
                    diff_vs_textbook_ci=[dlo, dhi], break_even_pips=be,
                    break_even_pips_median=float(np.median(list(be.values()))) if be else float("nan"),
+                   gross_total_pnl_pct=float(daily["gross_pnl_pct"].sum()),
+                   commission_total_pct=float(sum(t["commission_pct"] for t in trades)),
+                   cost_pips=cp, commission_pips=mp, cost_pips_median=_median(cp),
+                   commission_pips_median=_median(mp),
                    entry_rate=p, realization=_realization(trades),
                    pieces_trades={k: float(np.mean([_piece_flags_trade(t)[k] for t in trades])) if trades else 0.0
                                   for k in PIECES},
@@ -184,7 +218,7 @@ def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, d
     return dict(metrics=metrics, daily=daily, trades=trades, tdaily=tdaily, rdaily=median_daily)
 
 
-def _report_block(ds_name, group, res, trading) -> list[str]:
+def _report_block(ds_name, group, res, trading, costs_on: bool) -> list[str]:
     m = res["metrics"]
     mm, tm = m["model"], m["textbook"]
     d = res["daily"]
@@ -206,10 +240,9 @@ def _report_block(ds_name, group, res, trading) -> list[str]:
     lines.append(f"Against {N_RANDOM} random traders who took the same number of trades, the model beat "
                  f"{100 * m['random_percentile']:.0f}% of them.\n")
     lines.append(f"Its worst drop from a peak was {mm['max_dd_pct']:.1f}% of capital.\n")
-    be = m["break_even_pips_median"]
-    if np.isfinite(be):
-        lines.append(f"The average trade earned {be:.2f} pips before costs, so a round-trip cost above {be:.2f} pips "
-                     f"would erase the profit.\n")
+    lines += _break_even_lines(m["break_even_pips_median"])
+    if costs_on:
+        lines += _cost_lines(m)
     r = m["realization"]
     lines.append(f"Most used entry: {_top(r['entry'])}. Most used stop: {_top(r['stop'])}. Most used target: "
                  f"{_top(r['target'])}. Most traded window: {_top(r['window'])}. Most swept pool: "

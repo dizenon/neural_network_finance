@@ -439,5 +439,14 @@ def resolve_train(spec: ModelSpec) -> TrainSpec:
     return TrainSpec(**d)
 
 
-def resolve_costs(spec: ModelSpec, ds_spec: DatasetSpec) -> dict:
-    return dict(spec.costs) if spec.costs is not None else dict(ds_spec.costs)
+def dataset_costs(name: str, built_costs: dict) -> dict:
+    """A dataset's costs as its YAML says now: costs are a simulation setting, so no rebuild is needed.
+    Falls back to the costs stored at build time when the YAML is gone (DESIGN_lot_commission §6)."""
+    if (Path(CONFIG_DIR) / "datasets" / f"{name}.yaml").exists():
+        return load_dataset_spec(name).costs
+    return copy.deepcopy(built_costs)
+
+
+def resolve_costs(spec: ModelSpec, ds_costs: dict) -> dict:
+    """The model's own costs override every dataset's; otherwise the dataset's (from dataset_costs)."""
+    return copy.deepcopy(spec.costs if spec.costs is not None else ds_costs)

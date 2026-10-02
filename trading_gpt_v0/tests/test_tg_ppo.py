@@ -10,7 +10,7 @@ from trading_gpt_v0.dataset import DaySampler, load_dataset
 from trading_gpt_v0.ppo import gae
 
 SMOKE = {"name": "smoke", "datasets": [{"name": "syn_small", "weight": 1.0}], "architecture": "tiny",
-         "shape": "flexible", "management": "bracket",
+         "shape": "flexible", "management": "bracket", "costs": {"spread_pips": 0.5, "commission_per_lot": 2.5},
          "training": {"iters": 2, "pretrain_steps": 5, "bc_steps": 5, "bc_days": 4, "val_days": 2,
                       "days_per_iter": 4, "eval_every": 1}}
 
@@ -31,6 +31,7 @@ def test_training_smoke(workdir):
         assert (out / f).exists(), f
     card = json.loads((out / "model_card.json").read_text())
     assert card["management"] == "bracket" and card["training"]["iters_run"] == 2
+    assert card["costs"][0]["commission_per_lot"] == 2.5
     with pytest.raises(SystemExit):
         main(["train", "--model", "smoke"])  # refuses to overwrite
 
