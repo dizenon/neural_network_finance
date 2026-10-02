@@ -21,6 +21,7 @@ from .constants import (
     CSV_FORMATS,
     DEFAULT_POOL_SESSIONS,
     DEFAULT_WINDOWS,
+    DO_NOTHING,
     INTERVAL_MINUTES,
     MANAGEMENTS,
     POOL_SESSION_NAMES,
@@ -69,7 +70,7 @@ PRESETS: dict[str, dict] = {
 TRAIN_COMMON = dict(clip=0.2, gamma=1.0, gae_lambda=0.95, value_coef=0.5, entropy_start=0.01,
                     entropy_end=0.001, aux_coef=0.1, bc_entry_weight=20.0, target_kl=0.02, grad_clip=0.5,
                     weight_decay=0.01, beta1=0.9, beta2=0.999, min_lr_ratio=0.1, ppo_epochs=4, seed=0,
-                    device="auto")
+                    device="auto", do_nothing="free", do_nothing_punishment=0.05, do_nothing_fade=True)
 TRAIN_DEFAULTS: dict[str, dict] = {
     "tiny": dict(days_per_iter=32, iters=300, lr=1e-3, warmup_iters=10, eval_every=25, patience=6,
                  pretrain_steps=200, bc_steps=200, bc_days=200, val_days=200, minibatches=4),
@@ -166,6 +167,9 @@ class TrainSpec:
     ppo_epochs: int = 4
     seed: int = 0
     device: str = "auto"
+    do_nothing: str = "free"  # "free" or "punished": is a day without a trade punished? (DESIGN_do_nothing §2)
+    do_nothing_punishment: float = 0.05  # % of K per idle day, used when do_nothing is "punished"
+    do_nothing_fade: bool = True  # True: the punishment shrinks to 0 by the halfway point of PPO; False: it stays
 
 
 @dataclass
@@ -270,6 +274,19 @@ def _check_costs(c: dict, where: str) -> dict:
                             f"{ccy}); got {k!r}: {v!r}")
     c["commission_fx"] = {k: float(v) for k, v in fx.items()}
     return c
+
+
+def _check_do_nothing(d: dict, where: str) -> None:
+    """Validate the do-nothing settings of a resolved training dict in place (DESIGN_do_nothing §2)."""
+    if d["do_nothing"] not in DO_NOTHING:
+        raise TGPTError(f"{where}: do_nothing must be one of {DO_NOTHING}")
+    p = d["do_nothing_punishment"]
+    if not _number(p) or not 0 < p <= 1:
+        raise TGPTError(f"{where}: do_nothing_punishment must be a number above 0 and at most 1 (% of capital per "
+                        "idle day); to switch the punishment off, use do_nothing: free")
+    d["do_nothing_punishment"] = float(p)
+    if not isinstance(d["do_nothing_fade"], bool):
+        raise TGPTError(f"{where}: do_nothing_fade must be true or false")
 
 
 def parse_hhmm(s: str) -> int:
@@ -390,6 +407,7 @@ def model_spec_from_dict(d: dict, stem: str | None = None) -> ModelSpec:
         raise TGPTError(f"{where}: management must be one of {MANAGEMENTS}")
     _check_keys(spec.overrides, {f.name for f in dataclasses.fields(ArchSpec)}, f"{where}.overrides")
     _check_keys(spec.training, {f.name for f in dataclasses.fields(TrainSpec)}, f"{where}.training")
+    resolve_train(spec)
     resolve_trading(spec)
     if spec.costs is not None:
         spec.costs = _check_costs(_merge(COSTS_DEFAULT, spec.costs, f"{where}.costs"), f"{where}.costs")
@@ -436,6 +454,7 @@ def resolve_train(spec: ModelSpec) -> TrainSpec:
     d = dict(TRAIN_COMMON)
     d.update(TRAIN_DEFAULTS[spec.architecture])
     d.update(spec.training)
+    _check_do_nothing(d, f"model {spec.name}.training")
     return TrainSpec(**d)
 
 

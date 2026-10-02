@@ -78,11 +78,20 @@ def list_models() -> list[dict]:
     return out
 
 
+def do_nothing_label(card: dict) -> str:
+    """How doing nothing was treated in training, from a model card: "free", or e.g. "punished 0.05%, fades"
+    (DESIGN_do_nothing §5). Cards from before this setting existed do not mention it: those models learned free."""
+    tr = card.get("training", {})
+    if tr.get("do_nothing", "free") != "punished":
+        return "free"
+    return f"punished {tr['do_nothing_punishment']:g}%, {'fades' if tr['do_nothing_fade'] else 'stays'}"
+
+
 def card_summary_row(card: dict) -> dict:
     tr = card.get("training", {})
     row = {
         "name": card.get("name"), "final": card.get("final", False), "shape": card.get("shape"),
-        "management": card.get("management"),
+        "management": card.get("management"), "do_nothing": do_nothing_label(card),
         "datasets": ",".join(f"{d['name']}:{d['weight']:.2g}" for d in card.get("datasets", [])),
         "preset": card.get("preset"), "params": card.get("n_params"), "best_iter": tr.get("best_iter"),
         "val_utility": tr.get("best_val_utility"), "test_%K": None, "test_ci": None, "trades/wk": None,

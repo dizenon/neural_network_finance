@@ -64,3 +64,6 @@ def test_smoke_all_styles(built, model):
     main(["signal", "--model", model, "--csv", str(recent)])
     assert any((built / "signals" / model).glob("*.json"))
     main(["compare", "--models", model])
+    if model == "syn_flex_bracket":  # this smoke model learned with doing nothing punished
+        assert "no trade was punished by 0.05% of capital, fading" in (out / "report.md").read_text()
+        assert "| punished 0.05%, fades |" in (built / "runs/compare_test.md").read_text()

@@ -7,6 +7,7 @@ SOURCES = ["csv", "binance", "synthetic"]
 CSV_FORMATS = ["generic", "histdata", "metatrader", "dukascopy"]
 SHAPES = ["firm", "flexible"]
 MANAGEMENTS = ["bar", "bracket", "mixed"]
+DO_NOTHING = ["free", "punished"]  # learning toggle: is a day without a trade punished? (DESIGN_do_nothing §2)
 WINDOW_NAMES = ["asia_kz", "london_kz", "ny_am_kz", "ny_sb_am", "london_close", "ny_sb_pm"]
 DEFAULT_WINDOWS = {"asia_kz": ["20:00", "24:00"], "london_kz": ["02:00", "05:00"],
                    "ny_am_kz": ["07:00", "10:00"], "ny_sb_am": ["10:00", "11:00"],

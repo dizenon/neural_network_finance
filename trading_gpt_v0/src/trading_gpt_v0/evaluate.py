@@ -13,14 +13,14 @@ import pandas as pd
 
 from .backtest import NeuralPolicy, apply_kill_switch, run_days
 from .baselines import RandomTrader, Textbook
-from .config import TradingSpec, model_spec_from_dict
+from .config import TradingSpec, model_spec_from_dict, resolve_train
 from .constants import TGPTError, WINDOW_NAMES
 from .dataset import load_dataset
 from .env import check_lot_commission
 from .features import FI
 from .metrics import block_bootstrap_ci, break_even_pips, cost_pips, daily_metrics, paired_diff_ci, trade_metrics
 from .plots import plot_equity, plot_monthly, plot_pieces, plot_r_hist, plot_realization, plot_trade
-from .registry import load_policy, model_dir, read_card, write_card
+from .registry import do_nothing_label, load_policy, model_dir, read_card, write_card
 from .train import resolve_device
 
 log = logging.getLogger(__name__)
@@ -96,7 +96,8 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
     out.mkdir(parents=True, exist_ok=True)
     metrics, card_eval, report = {}, {}, [f"# trading_gpt_v0 report — {name} — {split} years\n",
                                           f"Shape **{shape}**, trade management **{style}**, "
-                                          f"costs: {_costs_text(costs)}.\n"]
+                                          f"costs: {_costs_text(costs)}.\n",
+                                          f"Learning: {_learning_text(resolve_train(spec))}\n"]
     all_daily, all_trades = [], []
     for di, ds in enumerate(datasets):
         metrics[ds.name], card_eval[ds.name] = {}, {}
@@ -150,6 +151,15 @@ def _costs_text(costs) -> str:
     if c["commission_per_lot"] > 0:
         parts.append(f"commission {c['commission_per_lot']:g} {c['commission_currency']} per lot per side")
     return ", ".join(parts)
+
+
+def _learning_text(t) -> str:
+    """How doing nothing was treated while the model learned (DESIGN_do_nothing §5)."""
+    if t.do_nothing != "punished":
+        return "doing nothing was free (no punishment for days without a trade)."
+    how = "fading to zero halfway through learning" if t.do_nothing_fade else "for the whole of learning"
+    return (f"a day with a chance to trade but no trade was punished by {t.do_nothing_punishment:g}% of capital, "
+            f"{how}. The results below are real profit; the punishment is not counted.")
 
 
 def _break_even_lines(be: float) -> list[str]:
@@ -309,17 +319,20 @@ def compare_models(names: list[str], split: str = "test") -> str:
     for n in names:
         card = read_card(n)
         ev = card.get("eval", {}).get(split)
+        dn = do_nothing_label(card)
         if not ev:
-            rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | not evaluated on {split} | | | | |")
+            rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | {dn} | not evaluated on {split} "
+                        f"| | | | |")
             continue
         first = card["datasets"][0]["name"]
         s = (ev.get(first) or {}).get("seen") or {}
-        rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | {s.get('total_pnl_pct', float('nan')):+.2f} | "
+        rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | {dn} | "
+                    f"{s.get('total_pnl_pct', float('nan')):+.2f} | "
                     f"[{s.get('ci_lo', float('nan')):+.3f}, {s.get('ci_hi', float('nan')):+.3f}] | "
                     f"{s.get('trades_per_week', float('nan')):.1f} | {s.get('max_dd_pct', float('nan')):.1f} | "
                     f"{s.get('textbook_total_pnl_pct', float('nan')):+.2f} |")
-    table = ("| model | management | shape | total % of K | 95% range per day | trades/week | worst drop % | "
-             "textbook % |\n|---|---|---|---|---|---|---|---|\n" + "\n".join(rows))
+    table = ("| model | management | shape | doing nothing | total % of K | 95% range per day | trades/week | "
+             "worst drop % | textbook % |\n|---|---|---|---|---|---|---|---|---|\n" + "\n".join(rows))
     from .constants import RUNS_DIR
 
     path = Path(RUNS_DIR) / f"compare_{split}.md"

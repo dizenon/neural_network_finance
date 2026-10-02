@@ -39,14 +39,15 @@ from .dataset import DaySampler, load_dataset, val_subset
 from .env import check_lot_commission
 from .features import FEATURE_NAMES
 from .policy import TradingPolicy
-from .ppo import bc_step, collect_demos, pretrain_step, ppo_update, rollout
+from .ppo import bc_step, collect_demos, idle_share, pretrain_step, ppo_update, punishment_at, rollout
 from .registry import check_n_pos, load_checkpoint, model_dir, read_card, save_checkpoint, write_card
 from .timeutil import label_to_date
 
 log = logging.getLogger(__name__)
 
 LOG_FIELDS = ["iter", "stage", "lr", "train_utility", "val_utility", "val_pnl", "val_trades_per_day",
-              "policy_loss", "value_loss", "entropy", "approx_kl", "aux_loss", "elapsed_s"]
+              "policy_loss", "value_loss", "entropy", "approx_kl", "aux_loss", "elapsed_s", "train_idle_share",
+              "punishment"]
 
 
 def resolve_device(pref: str) -> str:
@@ -285,17 +286,22 @@ def _run(ctx: Context, name: str, out, resume: bool, splits, validate: bool, fix
         for g in opt.param_groups:
             g["lr"] = lr
         ent_coef = t.entropy_start + (t.entropy_end - t.entropy_start) * it / max(1, iters - 1)
+        punishment = punishment_at(t, it, iters)
         picks = sampler.sample(t.days_per_iter)
         gen = torch.Generator(device=ctx.dev).manual_seed(t.seed * 100003 + it)
         res = rollout(model, ctx.datasets, picks, ctx.trading, ctx.style, ctx.shape, ctx.costs, ctx.dev, gen)
-        stats = ppo_update(model, opt, res, picks, ctx.datasets, ctx.style, t, ent_coef, ctx.dev, rng)
+        stats = ppo_update(model, opt, res, picks, ctx.datasets, ctx.style, t, ent_coef, ctx.dev, rng,
+                           punishment=punishment)
         it += 1
         train_util = float(res.daily["utility"].mean())
+        idle = idle_share(res.records, res.daily)
         if it % 10 == 0:
-            log.info("iter %d/%d train utility %.4f trades/day %.2f entropy %.3f kl %.4f", it, iters, train_util,
-                     float(res.daily["n_trades"].mean()), stats["entropy"], stats["approx_kl"])
+            log.info("iter %d/%d train utility %.4f trades/day %.2f idle %.0f%% punishment %.4f entropy %.3f "
+                     "kl %.4f", it, iters, train_util, float(res.daily["n_trades"].mean()), 100 * idle, punishment,
+                     stats["entropy"], stats["approx_kl"])
         if it % t.eval_every == 0 or it == iters:
-            row = dict(iter=it, stage="ppo", lr=lr, train_utility=train_util, elapsed_s=time.time() - t0, **stats)
+            row = dict(iter=it, stage="ppo", lr=lr, train_utility=train_util, train_idle_share=idle,
+                       punishment=punishment, elapsed_s=time.time() - t0, **stats)
             if validate:
                 sc = val_score(ctx, NeuralPolicy(model, ctx.style, ctx.dev), vpicks)
                 row.update(sc)
@@ -336,7 +342,8 @@ def _finish_card(ctx, name, out, model, iters_run, best_iter, best, wall, valida
         "training": {"pretrain_steps": t.pretrain_steps, "bc_steps": t.bc_steps, "iters_run": iters_run,
                      "best_iter": best_iter, "best_val_utility": best if validate else None,
                      "textbook_val_utility": tb_util, "donothing_val_utility": 0.0 if validate else None,
-                     "wall_time_s": wall, "device": ctx.dev},
+                     "wall_time_s": wall, "device": ctx.dev, "do_nothing": t.do_nothing,
+                     "do_nothing_punishment": t.do_nothing_punishment, "do_nothing_fade": t.do_nothing_fade},
         "notes": [],
         "eval": {},
     }

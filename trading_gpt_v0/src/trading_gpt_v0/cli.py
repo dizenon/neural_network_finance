@@ -71,6 +71,8 @@ def cmd_new_model(a):
         refs.append({"name": name, "weight": float(w) if w else 1.0})
     d = {"name": a.name, "datasets": refs, "architecture": a.preset, "shape": a.shape,
          "management": a.management}
+    if a.do_nothing == "punished":
+        d["training"] = {"do_nothing": "punished"}
     if a.init_from:
         d["init_from"] = a.init_from
     model_spec_from_dict(d, stem=a.name)
@@ -207,6 +209,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--preset", required=True)
     x.add_argument("--shape", default="firm", choices=["firm", "flexible"])
     x.add_argument("--management", default="bracket", choices=["bar", "bracket", "mixed"])
+    x.add_argument("--do-nothing", dest="do_nothing", default="free", choices=["free", "punished"],
+                   help="punish days without a trade while the model learns (DESIGN_do_nothing)")
     x.add_argument("--init-from", dest="init_from")
     x.set_defaults(func=cmd_new_model)
 

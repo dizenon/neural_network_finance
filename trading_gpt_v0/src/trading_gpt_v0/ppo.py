@@ -41,6 +41,41 @@ def decision_rewards(records: list, rewards: list) -> np.ndarray:
     return out, by_day
 
 
+def punishment_at(tspec, it: int, iters: int) -> float:
+    """The punishment for an idle day at PPO iteration `it` (0-based) of a run of `iters` iterations, in % of K
+    (DESIGN_do_nothing §3). It is 0 when doing nothing is free. With do_nothing_fade it shrinks in a straight line
+    from full strength at the first iteration to 0 at the halfway point and stays 0 after it, so the second half of
+    learning can unlearn trades taken only to avoid the punishment; without fade it stays at full strength."""
+    if tspec.do_nothing != "punished":
+        return 0.0
+    if not tspec.do_nothing_fade:
+        return float(tspec.do_nothing_punishment)
+    return float(tspec.do_nothing_punishment) * max(0.0, 1.0 - it / max(1.0, (iters - 1) / 2))
+
+
+def idle_days(records: list, daily) -> list[int]:
+    """Rollout days (indices into picks and daily) on which the model had at least one chance to trade, i.e. an
+    entry decision, but opened no trade (DESIGN_do_nothing §3)."""
+    chances = sorted({r["day"] for r in records if r["kind"] == 0})
+    n_trades = daily["n_trades"].to_numpy()
+    return [d for d in chances if n_trades[d] == 0]
+
+
+def idle_share(records: list, daily) -> float:
+    """Share of the days with a chance to trade on which the model opened no trade (0 when there was no chance)."""
+    chances = {r["day"] for r in records if r["kind"] == 0}
+    return len(idle_days(records, daily)) / len(chances) if chances else 0.0
+
+
+def punish_idle_days(R: np.ndarray, by_day: dict, records: list, daily, punishment: float) -> np.ndarray:
+    """A copy of the decision rewards R with `punishment` subtracted from the last decision of every idle day: the
+    punishment arrives when the day ends without a trade (DESIGN_do_nothing §3)."""
+    R = R.copy()
+    for d in idle_days(records, daily):
+        R[by_day[d][-1]] -= punishment
+    return R
+
+
 def collate_records(records: list, device) -> dict:
     return dict(
         pos=torch.from_numpy(np.stack([r["pos"] for r in records])).to(device),
@@ -117,12 +152,15 @@ def rollout(model, datasets, picks, trading, management, shape, costs_list, devi
     return res
 
 
-def ppo_update(model, opt, res, picks, datasets, style, tspec, ent_coef, device, rng) -> dict:
+def ppo_update(model, opt, res, picks, datasets, style, tspec, ent_coef, device, rng,
+               punishment: float = 0.0) -> dict:
     records = res.records
     stats = dict(policy_loss=0.0, value_loss=0.0, entropy=0.0, approx_kl=0.0, aux_loss=0.0)
     if not records:
         return stats
     R, by_day = decision_rewards(records, res.rewards)
+    if punishment > 0:
+        R = punish_idle_days(R, by_day, records, res.daily, punishment)
     values = np.array([r["value"] for r in records])
     adv = np.zeros(len(records))
     ret = np.zeros(len(records))
