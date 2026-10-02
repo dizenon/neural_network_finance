@@ -6,13 +6,16 @@ trade side s = +1 (long) or -1 (short): "adverse" means s*(price - level) <= 0.
 
 from __future__ import annotations
 
+import logging
 import math
+import re
 from dataclasses import dataclass
 
 import numpy as np
 
 from .constants import (
     A,
+    CURRENCIES,
     ENTRY_ITEMS,
     MGMT_TYPES,
     MSL_ITEMS,
@@ -25,8 +28,11 @@ from .constants import (
     TP_FRACS,
     TP_ITEMS,
     WINDOW_NAMES,
+    TGPTError,
 )
 from .features import FI, LI
+
+log = logging.getLogger(__name__)
 
 SIDE_PREFIX = {1: "up", -1: "dn"}
 LONG, SHORT = 1, 2  # type head indices (0 = none)
@@ -60,6 +66,8 @@ class DayData:
     pip: float = 0.0001
     series: int = 0
     n_grid: int = 0      # calendar length of the day (the live day may have fewer bars so far)
+    lot_comm_rate: float = 0.0  # per-lot commission that scales with price (fraction of notional per fill)
+    lot_comm_unit: float = 0.0  # per-lot commission per unit, in price units, per fill
 
     @property
     def n(self) -> int:
@@ -84,8 +92,57 @@ def firm_candidates(feats: np.ndarray, trading) -> tuple[np.ndarray, np.ndarray]
     return out[0], out[1]
 
 
+def fx_pair(symbol: str):
+    """(base, quote) of a forex symbol such as EURUSD, eurusd_5m or DAT_ASCII_USDJPY_M1; None if none is found."""
+    s = re.sub("[^A-Z]", "", str(symbol).upper())
+    for k in range(len(s) - 5):
+        base, quote = s[k:k + 3], s[k + 3:k + 6]
+        if base in CURRENCIES and quote in CURRENCIES and base != quote:
+            return base, quote
+    return None
+
+
+def lot_commission_terms(costs: dict, symbol: str, asset_class: str, lot_size: float,
+                         warn: bool = False) -> tuple[float, float]:
+    """The per-lot commission of one instrument as (lot_comm_rate, lot_comm_unit), in its price currency.
+
+    A fill of u units (per K) at price y pays u * (lot_comm_rate * y + lot_comm_unit) on top of the percentage
+    commission (DESIGN_lot_commission §3).
+    """
+    c = float(costs.get("commission_per_lot", 0.0))
+    if c <= 0:
+        return 0.0, 0.0
+    per_unit = c / float(lot_size)
+    if asset_class != "fx":
+        return 0.0, per_unit
+    pair = fx_pair(symbol)
+    if pair is None:
+        if warn:
+            log.warning("%s: no currency pair found in the symbol; commission_per_lot is taken to be in its price "
+                        "currency", symbol)
+        return 0.0, per_unit
+    base, quote = pair
+    ccy = costs.get("commission_currency", "USD")
+    if quote == ccy:
+        return 0.0, per_unit
+    if base == ccy:
+        return per_unit, 0.0
+    fx = costs.get("commission_fx") or {}
+    if quote in fx:
+        return 0.0, per_unit * float(fx[quote])
+    raise TGPTError(f"{symbol} is priced in {quote} but commission_per_lot is in {ccy}: add "
+                    f"commission_fx: {{{quote}: <{quote} per 1 {ccy}>}} to the costs")
+
+
+def check_lot_commission(datasets, costs_list) -> None:
+    """Fail before any work starts if a per-lot commission cannot be converted for some instrument."""
+    for ds, c in zip(datasets, costs_list):
+        for s in ds.series:
+            lot_commission_terms(c, s["symbol"], s["asset_class"], s["lot_size"], warn=True)
+
+
 def make_day(arrays: dict, start: int, end: int, trading, costs: dict, pip: float, symbol="", label=0,
-             series=0) -> DayData:
+             series=0, asset_class: str = "fx", lot_size: float = 100000.0) -> DayData:
     """Slice one day [start, end) of series arrays (dataset mmaps or live arrays) into a DayData."""
     sl = slice(start, end)
     feats = np.asarray(arrays["features"][sl], dtype=np.float32)
@@ -94,18 +151,20 @@ def make_day(arrays: dict, start: int, end: int, trading, costs: dict, pip: floa
     spread = np.where(np.isfinite(raw_spread), raw_spread, const) if costs["spread_from_data"] else \
         np.full(end - start, const)
     cu, cd = firm_candidates(feats, trading)
+    lot_rate, lot_unit = lot_commission_terms(costs, symbol, asset_class, lot_size)
     return DayData(O=np.asarray(arrays["open"][sl], dtype=float), H=np.asarray(arrays["high"][sl], dtype=float),
                    L=np.asarray(arrays["low"][sl], dtype=float), C=np.asarray(arrays["close"][sl], dtype=float),
                    spread=spread, atr=np.asarray(arrays["atr"][sl], dtype=float),
                    levels=np.asarray(arrays["levels"][sl], dtype=float), feats=feats, cand_up=cu, cand_dn=cd,
                    ts=np.asarray(arrays["ts"][sl]), slippage=costs["slippage_pips"] * pip,
                    commission=costs["commission_rate"], symbol=symbol, label=label, pip=pip, series=series,
-                   n_grid=int(arrays["n_grid"][start]))
+                   n_grid=int(arrays["n_grid"][start]), lot_comm_rate=lot_rate, lot_comm_unit=lot_unit)
 
 
 class Position:
     __slots__ = ("side", "fill", "e", "d0", "q", "f_eff", "f_req", "phi", "realized", "gross", "sl", "tp", "hard",
-                 "initial_sl", "mode", "emergency", "bars", "fill_bar", "decision_bar", "items", "pieces", "exits")
+                 "initial_sl", "mode", "emergency", "bars", "fill_bar", "decision_bar", "items", "pieces", "exits",
+                 "fees")
 
 
 class DayEnv:
@@ -309,6 +368,7 @@ class DayEnv:
         f[16] = float(self._entries_allowed())
         f[18] = float(self.d.cand_up[i])
         f[19] = float(self.d.cand_dn[i])
+        f[20] = np.clip(self.round_trip_cost(i) / a, 0, 5)
         return f
 
     def lv_features(self) -> np.ndarray:
@@ -328,6 +388,17 @@ class DayEnv:
         return dict(kind=k, pos=self.pos_features(), lv=self.lv_features(), masks=self.masks(), bar=self.i)
 
     # ------------------------------------------------------------------ money
+
+    def _fee(self, price: float, units: float) -> float:
+        """Commission of a fill of `units` (per K) at `price`, as a fraction of K: percentage + per lot."""
+        d = self.d
+        return units * ((d.commission + d.lot_comm_rate) * price + d.lot_comm_unit)
+
+    def round_trip_cost(self, i: int) -> float:
+        """Cost of opening and closing one unit around bar i's close, in price units: the spread, slippage on
+        both sides and commission on both sides (DESIGN_lot_commission §4)."""
+        d = self.d
+        return float(d.spread[i] + 2 * d.slippage + 2 * self._fee(d.C[i], 1.0))
 
     def mark(self, price: float) -> float:
         P = self.closed_pnl
@@ -413,7 +484,8 @@ class DayEnv:
         pos.f_req = o["f_req"]
         pos.e = price + s * (half + (self.d.slippage if market else 0.0))
         pos.phi = 1.0
-        pos.realized = -self.d.commission * price * pos.q
+        pos.fees = self._fee(price, pos.q)
+        pos.realized = -pos.fees
         pos.gross = 0.0
         pos.sl, pos.tp = o["sl"], o["tp"]
         pos.initial_sl = S
@@ -440,7 +512,9 @@ class DayEnv:
             g = p.phi
         slip = self.d.slippage if reason in STOP_REASONS else 0.0
         y_eff = y - p.side * (self.d.spread[j] / 2 + slip)
-        p.realized += p.q * g * p.side * (y_eff - p.e) - self.d.commission * y * p.q * g
+        fee = self._fee(y, p.q * g)
+        p.realized += p.q * g * p.side * (y_eff - p.e) - fee
+        p.fees += fee
         p.gross += p.q * g * p.side * (y - p.fill)
         p.phi -= g
         p.exits.append(dict(bar=int(j), price=float(y), frac=float(g), reason=reason))
@@ -457,7 +531,8 @@ class DayEnv:
                    decision_bar=int(p.decision_bar), fill_bar=int(p.fill_bar), exit_bar=int(j),
                    fill_ts=int(self.d.ts[p.fill_bar]), fill=float(p.fill), e=float(p.e), d0=float(p.d0),
                    f_eff_pct=100 * p.f_eff, q=float(p.q), R=float(p.realized / p.f_eff),
-                   pnl_pct=100 * p.realized, gross_pnl_pct=100 * p.gross, hold_bars=int(j - p.fill_bar),
+                   pnl_pct=100 * p.realized, gross_pnl_pct=100 * p.gross, commission_pct=100 * p.fees,
+                   hold_bars=int(j - p.fill_bar),
                    exits=list(p.exits), partial=len(p.exits) > 1)
         rec.update(p.items)
         rec.update(p.pieces)

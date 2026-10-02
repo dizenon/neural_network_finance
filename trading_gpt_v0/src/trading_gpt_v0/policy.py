@@ -63,6 +63,18 @@ class Block(nn.Module):
         return x + self.drop(self.mlp(self.ln2(x)))
 
 
+class ZeroLinear(nn.Module):
+    """y = x @ weight.T with the weight created as zeros: building it draws no random numbers, unlike nn.Linear,
+    whose constructor always draws an initialisation (DESIGN_lot_commission §4)."""
+
+    def __init__(self, n_in: int, n_out: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(n_out, n_in))
+
+    def forward(self, x):
+        return F.linear(x, self.weight)
+
+
 class TradingPolicy(nn.Module):
     def __init__(self, arch: ArchSpec, n_sizes: int):
         super().__init__()
@@ -73,7 +85,10 @@ class TradingPolicy(nn.Module):
         self.drop = nn.Dropout(arch.dropout)
         self.blocks = nn.ModuleList([Block(arch) for _ in range(arch.n_layer)])
         self.ln_f = nn.LayerNorm(d)
-        self.trunk = nn.Sequential(nn.Linear(d + N_POS + N_LV, dh), nn.GELU(), nn.Linear(dh, dh), nn.GELU())
+        # The trunk sees the position features except the last one, the cost input; that enters through its own
+        # zero-start layer (cost_in, created last), so with costs off the model is exactly the pre-cost model, from
+        # its initial weights on (DESIGN_lot_commission §4).
+        self.trunk = nn.Sequential(nn.Linear(d + N_POS - 1 + N_LV, dh), nn.GELU(), nn.Linear(dh, dh), nn.GELU())
         self.type_head = nn.Linear(dh, 3)
         self.value_head = nn.Linear(dh, 1)
         self.entry = nn.ModuleList([nn.Linear(dh, 8) for _ in range(2)])
@@ -89,6 +104,7 @@ class TradingPolicy(nn.Module):
         self.mtp = nn.Linear(dh + 8, 8)
         self.mtpfrac = nn.Linear(dh, 3)
         self.aux_head = nn.Linear(d, 3)
+        self.cost_in = ZeroLinear(1, dh)
         hd = d // arch.n_head
         inv = 1.0 / (arch.rope_base ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd))
         freqs = torch.outer(torch.arange(arch.context_len, dtype=torch.float32), inv)
@@ -136,7 +152,8 @@ class TradingPolicy(nn.Module):
         """
         n = h.shape[0]
         dev = h.device
-        z = self.trunk(torch.cat([h, pos, lv], dim=-1))
+        x = torch.cat([h, pos[:, :-1], lv], dim=-1)
+        z = self.trunk[1:](self.trunk[0](x) + self.cost_in(pos[:, -1:]))
         value = self.value_head(z).squeeze(-1)
         out = torch.full((n, len(ACTION_FIELDS)), -1, dtype=torch.long, device=dev)
         logp = torch.zeros(n, device=dev)

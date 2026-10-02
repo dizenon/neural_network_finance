@@ -16,7 +16,7 @@ from .config import TradingSpec, dataset_spec_from_dict
 from .constants import (A, ASSET_CLASSES, ENTRY_ITEMS, MGMT_TYPES, MSL_ITEMS, MTP_ITEMS, SIGNALS_DIR, RUNS_DIR,
                         SL_FRACS, SL_ITEMS, TGPTError, TP_FRACS, TP_ITEMS)
 from .dataset import DAY_DTYPE, day_table, series_arrays
-from .env import DayEnv, Position, make_day
+from .env import DayEnv, Position, lot_commission_terms, make_day
 from .metrics import daily_metrics, trade_metrics
 from .plots import plot_equity
 from .policy import masks_to_torch, stack_masks
@@ -40,6 +40,15 @@ def _symbol_info(ckpt, symbol, spec):
             ac, pip, lot = d["symbols"][symbol]
             return ac, pip, lot
     return spec.default_asset_class, spec.default_pip_size, spec.default_lot_size
+
+
+def _check_commission(costs: dict, symbol: str, ac: str, lot: float) -> None:
+    """The model's training costs must convert for this file's instrument (DESIGN_lot_commission §3)."""
+    try:
+        lot_commission_terms(costs, symbol, ac, lot, warn=True)
+    except TGPTError as e:
+        raise TGPTError(f"{e}. The model was trained with these costs, so train it again with that setting, or run "
+                        "it on the instruments it was trained on") from None
 
 
 def _fmt_price(x, pip):
@@ -67,6 +76,7 @@ def _position_from_json(env: DayEnv, pj: dict) -> None:
     p.bars = int(max(0, (env.d.ts[env.i] - fill_time.timestamp()) // 300))
     p.fill_bar = p.decision_bar = env.i
     p.items, p.pieces, p.exits = {}, {}, []
+    p.fees = 0.0
     env.pos = p
     env._recompute_hard()
     env.event = bool(pj.get("event", False))
@@ -142,7 +152,8 @@ def run_signal(model_name: str, csv: str, position: str | None = None, drop_last
         print("day is over: no new signal (positions are flat at the end of the trading day)")
         return {}
     costs = ckpt["costs"][0]
-    d = make_day(arrays, start, end, trading, costs, pip, symbol, int(last["label"]))
+    _check_commission(costs, symbol, ac, lot)
+    d = make_day(arrays, start, end, trading, costs, pip, symbol, int(last["label"]), asset_class=ac, lot_size=lot)
     env = DayEnv(d, trading, ckpt["management"], ckpt["shape"])
     env.i = end - start - 1
     if position:
@@ -214,6 +225,7 @@ def run_replay(model_name: str, csv: str, start=None, end=None, fmt=None, tz=Non
     symbol = Path(csv).stem
     ac, pip, lot = _symbol_info(ckpt, symbol, spec)
     ds = MemDataset(symbol, spec, bars, series_arrays(bars, spec), symbol, ac, pip, lot)
+    _check_commission(ckpt["costs"][0], symbol, ac, lot)
     rows = [i for i, d in enumerate(ds.days) if d["usable"]
             and (start is None or label_to_date(d["label"]) >= start)
             and (end is None or label_to_date(d["label"]) <= end)]

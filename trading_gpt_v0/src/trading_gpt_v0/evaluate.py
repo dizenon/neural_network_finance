@@ -132,12 +132,22 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
     return out
 
 
+def _costs_on(c: dict) -> bool:
+    return bool(c["spread_pips"] > 0 or c["spread_from_data"] or c["slippage_pips"] > 0 or c["commission_rate"] > 0
+                or c["commission_per_lot"] > 0)
+
+
 def _costs_text(costs) -> str:
     c = costs[0] if isinstance(costs, list) else costs
-    if not any(float(v) for k, v in c.items() if k != "spread_from_data") and not c.get("spread_from_data"):
+    if not _costs_on(c):
         return "none (switched off — results look better than real trading would)"
-    return (f"spread {c['spread_pips']} pips{' (from data)' if c['spread_from_data'] else ''}, "
-            f"slippage {c['slippage_pips']} pips, commission {c['commission_rate']} of notional per fill")
+    parts = [f"spread {c['spread_pips']:g} pips{' (from data)' if c['spread_from_data'] else ''}",
+             f"slippage {c['slippage_pips']:g} pips"]
+    if c["commission_rate"] > 0:
+        parts.append(f"commission {c['commission_rate']:g} of notional per fill")
+    if c["commission_per_lot"] > 0:
+        parts.append(f"commission {c['commission_per_lot']:g} {c['commission_currency']} per lot per side")
+    return ", ".join(parts)
 
 
 def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, ds) -> dict:

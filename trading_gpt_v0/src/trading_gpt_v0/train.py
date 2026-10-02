@@ -32,12 +32,12 @@ from .config import (
     resolve_trading,
     resolve_train,
 )
-from .constants import FEATURE_VERSION, TGPTError
+from .constants import FEATURE_VERSION, N_POS, TGPTError
 from .dataset import DaySampler, load_dataset, val_subset
 from .features import FEATURE_NAMES
 from .policy import TradingPolicy
 from .ppo import bc_step, collect_demos, pretrain_step, ppo_update, rollout
-from .registry import load_checkpoint, model_dir, read_card, save_checkpoint, write_card
+from .registry import check_n_pos, load_checkpoint, model_dir, read_card, save_checkpoint, write_card
 from .timeutil import label_to_date
 
 log = logging.getLogger(__name__)
@@ -133,6 +133,7 @@ class Context:
     def payload(self, model, it, best) -> dict:
         return {"model_state": model.state_dict(), "arch": asdict(self.arch), "model_spec": asdict(self.spec),
                 "trading": asdict(self.trading), "costs": self.costs, "feature_version": FEATURE_VERSION,
+                "n_pos": N_POS,
                 "feature_names": FEATURE_NAMES, "management": self.style, "shape": self.shape,
                 "datasets": [{"name": ds.name, "weight": w, "spec": ds.meta["spec"],
                               "symbols": {s["symbol"]: [s["asset_class"], s["pip_size"], s["lot_size"]]
@@ -187,6 +188,7 @@ def _init_model(ctx: Context) -> TradingPolicy:
     model = TradingPolicy(ctx.arch, len(ctx.trading.size_menu)).to(ctx.dev)
     if ctx.spec.init_from:
         parent = load_checkpoint(model_dir(ctx.spec.init_from) / "best.pt")
+        check_n_pos(parent, f"init_from {ctx.spec.init_from}")
         if (parent["arch"] != asdict(ctx.arch) or parent["feature_version"] != FEATURE_VERSION
                 or parent["trading"]["size_menu"] != ctx.trading.size_menu):
             raise TGPTError(f"init_from {ctx.spec.init_from}: architecture, features or size_menu differ")
@@ -208,6 +210,7 @@ def _run(ctx: Context, name: str, out, resume: bool, splits, validate: bool, fix
     opt_state = None
     if resume and (out / "last.pt").exists():
         st = load_checkpoint(out / "last.pt")
+        check_n_pos(st, f"the run in {out}")
         model.load_state_dict(st["model_state"])
         stage, step, best, bad, best_iter = st["stage"], st["stage_step"], st["best"], st["bad"], st["best_iter"]
         opt_state = st.get("optimizer_state")
@@ -351,6 +354,7 @@ def _train_final(parent: str, resume: bool, overwrite: bool, device) -> str:
     if card.get("final"):
         raise TGPTError(f"{parent} is already a final model")
     pck = load_checkpoint(model_dir(parent) / "best.pt")
+    check_n_pos(pck, f"model {parent}")
     spec = model_spec_from_dict(pck["model_spec"])
     tspec = resolve_train(spec)
     name = f"{parent}-final"

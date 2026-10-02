@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from .config import ArchSpec, TradingSpec
-from .constants import MODELS_DIR, TGPTError
+from .constants import MODELS_DIR, N_POS, TGPTError
 from .policy import TradingPolicy
 
 
@@ -31,8 +31,17 @@ def load_checkpoint(path: Path) -> dict:
     return torch.load(path, map_location="cpu", weights_only=False)
 
 
+def check_n_pos(ckpt: dict, what: str) -> None:
+    """Checkpoints written before the cost input have 20 position inputs; they cannot be loaded."""
+    n = ckpt.get("n_pos", 20)
+    if n != N_POS:
+        raise TGPTError(f"{what} was trained by an older version of trading_gpt_v0 ({n} position inputs, now "
+                        f"{N_POS} with the cost input): train it again with --overwrite")
+
+
 def load_policy(name: str, device: str = "cpu"):
     ckpt = load_checkpoint(model_dir(name) / "best.pt")
+    check_n_pos(ckpt, f"model {name}")
     arch = ArchSpec(**ckpt["arch"])
     trading = TradingSpec(**ckpt["trading"])
     model = TradingPolicy(arch, len(trading.size_menu))

@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime as dt
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -34,7 +35,9 @@ from .constants import (
 
 CALENDAR_DEFAULT = dict(session_tz="America/New_York", day_start="17:00", day_end="17:00",
                         trading_weekdays=[0, 1, 2, 3, 4])
-COSTS_DEFAULT = dict(spread_pips=0.0, spread_from_data=False, slippage_pips=0.0, commission_rate=0.0)
+COSTS_DEFAULT = dict(spread_pips=0.0, spread_from_data=False, slippage_pips=0.0, commission_rate=0.0,
+                     commission_per_lot=0.0, commission_currency="USD", commission_fx={})
+COST_NUMBERS = ("spread_pips", "slippage_pips", "commission_rate", "commission_per_lot")
 SYNTHETIC_DEFAULT = dict(n_series=4, n_days=520, start="2021-01-04", seed=0, sigma_base=0.0004,
                          price0=1.10)
 PLANT_DEFAULT = dict(enabled=True, strength=0.3, pool="london", window=["07:00", "10:00"], horizon=36)
@@ -108,7 +111,7 @@ class DatasetSpec:
     start: str = "2000-01-01"
     end: str | None = None
     max_missing_frac: float = 0.2
-    costs: dict = field(default_factory=lambda: dict(COSTS_DEFAULT))
+    costs: dict = field(default_factory=lambda: copy.deepcopy(COSTS_DEFAULT))
     synthetic: dict | None = None
 
     @property
@@ -243,6 +246,32 @@ def _merge(defaults: dict, given: dict | None, where: str) -> dict:
     return out
 
 
+def _number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _check_costs(c: dict, where: str) -> dict:
+    """Validate a merged costs dict in place (DESIGN_lot_commission §2) and return it."""
+    for k in COST_NUMBERS:
+        if not _number(c[k]) or c[k] < 0:
+            raise TGPTError(f"{where}: {k} must be a number >= 0")
+        c[k] = float(c[k])
+    if not isinstance(c["spread_from_data"], bool):
+        raise TGPTError(f"{where}: spread_from_data must be true or false")
+    ccy = c["commission_currency"]
+    if not isinstance(ccy, str) or not re.fullmatch(r"[A-Z]{3}", ccy):
+        raise TGPTError(f"{where}: commission_currency must be a 3-letter code such as USD")
+    fx = c["commission_fx"]
+    if not isinstance(fx, dict):
+        raise TGPTError(f"{where}: commission_fx must be a mapping such as {{JPY: 150}}")
+    for k, v in fx.items():
+        if not (isinstance(k, str) and re.fullmatch(r"[A-Z]{3}", k)) or not _number(v) or v <= 0:
+            raise TGPTError(f"{where}: commission_fx entries look like JPY: 150 (units of that currency per 1 "
+                            f"{ccy}); got {k!r}: {v!r}")
+    c["commission_fx"] = {k: float(v) for k, v in fx.items()}
+    return c
+
+
 def parse_hhmm(s: str) -> int:
     m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(s))
     if not m:
@@ -313,7 +342,7 @@ def dataset_spec_from_dict(d: dict, stem: str | None = None) -> DatasetSpec:
             if parse_hhmm(a) >= parse_hhmm(b):
                 raise TGPTError(f"{where}.{attr}.{k}: start must be before end")
         setattr(spec, attr, {k: list(val[k]) for k in names})
-    spec.costs = _merge(COSTS_DEFAULT, spec.costs, f"{where}.costs")
+    spec.costs = _check_costs(_merge(COSTS_DEFAULT, spec.costs, f"{where}.costs"), f"{where}.costs")
     if spec.source == "synthetic":
         syn = dict(spec.synthetic or {})
         plant = _merge(PLANT_DEFAULT, syn.pop("plant", None), f"{where}.synthetic.plant")
@@ -363,7 +392,7 @@ def model_spec_from_dict(d: dict, stem: str | None = None) -> ModelSpec:
     _check_keys(spec.training, {f.name for f in dataclasses.fields(TrainSpec)}, f"{where}.training")
     resolve_trading(spec)
     if spec.costs is not None:
-        spec.costs = _merge(COSTS_DEFAULT, spec.costs, f"{where}.costs")
+        spec.costs = _check_costs(_merge(COSTS_DEFAULT, spec.costs, f"{where}.costs"), f"{where}.costs")
     return spec
 
 

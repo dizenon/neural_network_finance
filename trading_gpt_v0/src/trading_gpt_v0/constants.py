@@ -35,8 +35,12 @@ DATA_DIR, MODELS_DIR, RUNS_DIR, SIGNALS_DIR, CONFIG_DIR = "data", "models", "run
 
 N_FEATURES = 145
 N_LEVELS = 18
-N_POS = 20
+N_POS = 21  # position features (§9.11) + the cost input (DESIGN_lot_commission §4)
 N_LV = 36
+# Currency codes recognised inside forex symbols, to convert a per-lot commission (DESIGN_lot_commission §3).
+CURRENCIES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "SEK", "NOK", "DKK", "SGD", "HKD", "CNH",
+              "CNY", "MXN", "ZAR", "TRY", "PLN", "HUF", "CZK", "ILS", "RUB", "INR", "KRW", "BRL", "THB", "XAU",
+              "XAG", "XPT", "XPD")
 
 
 class TGPTError(Exception):

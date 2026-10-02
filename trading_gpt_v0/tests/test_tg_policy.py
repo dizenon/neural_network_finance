@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from trading_gpt_v0.config import PRESETS, ArchSpec
-from trading_gpt_v0.constants import A
+from trading_gpt_v0.constants import A, N_POS
 from trading_gpt_v0.policy import MASK_KEYS, TradingPolicy, masks_to_torch
 
 SHAPES = dict(type=(3,), entry=(2, 8), size=(2, 4), mode=(2, 2), sl=(2, 8, 9), slfrac=(2, 2), tp=(2, 8, 9),
@@ -31,7 +31,7 @@ def test_sampled_actions_respect_masks():
     m = random_masks(n, rng)
     kinds = torch.from_numpy(rng.integers(0, 2, n))
     h = torch.randn(n, 64)
-    pos, lv = torch.randn(n, 20), torch.randn(n, 36)
+    pos, lv = torch.randn(n, N_POS), torch.randn(n, 36)
     for style in ("bar", "bracket", "mixed"):
         g = torch.Generator().manual_seed(1)
         with torch.no_grad():
@@ -62,11 +62,28 @@ def test_greedy_deterministic():
     pol = tiny()
     rng = np.random.default_rng(1)
     m = masks_to_torch(random_masks(50, rng), "cpu")
-    args = (torch.randn(50, 64), torch.randn(50, 20), torch.randn(50, 36), m, torch.zeros(50, dtype=torch.long),
+    args = (torch.randn(50, 64), torch.randn(50, N_POS), torch.randn(50, 36), m, torch.zeros(50, dtype=torch.long),
             "bracket")
     a1 = pol.run_heads(*args, greedy=True)[0]
     a2 = pol.run_heads(*args, greedy=True)[0]
     assert torch.equal(a1, a2)
+
+
+def test_cost_input_starts_switched_off():
+    pol = tiny()
+    rng = np.random.default_rng(2)
+    m = masks_to_torch(random_masks(50, rng), "cpu")
+    h, pos, lv = torch.randn(50, 64), torch.randn(50, N_POS), torch.randn(50, 36)
+    kinds = torch.zeros(50, dtype=torch.long)
+    pos2 = pos.clone()
+    pos2[:, -1] += 3.0
+    with torch.no_grad():
+        a = pol.run_heads(h, pos, lv, m, kinds, "bracket", greedy=True)
+        b = pol.run_heads(h, pos2, lv, m, kinds, "bracket", greedy=True)
+        assert torch.equal(a[0], b[0]) and torch.equal(a[3], b[3])  # zero-initialised: no effect until it learns
+        pol.cost_in.weight.fill_(0.5)
+        c = pol.run_heads(h, pos2, lv, m, kinds, "bracket", greedy=True)
+    assert not torch.allclose(a[3], c[3])  # once its weights move, the cost input changes the decision
 
 
 def test_encoder_causal_and_padding_invariant():

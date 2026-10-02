@@ -58,7 +58,8 @@ def env_for(ds, row: int, trading, management: str, shape: str, costs: dict) -> 
     first, n = int(day["first"]), int(day["n"])
     sid = int(day["series"])
     ser = ds.series[sid]
-    d = make_day(ds.a, first, first + n, trading, costs, ser["pip_size"], ser["symbol"], int(day["label"]), sid)
+    d = make_day(ds.a, first, first + n, trading, costs, ser["pip_size"], ser["symbol"], int(day["label"]), sid,
+                 asset_class=ser["asset_class"], lot_size=ser["lot_size"])
     return DayEnv(d, trading, management, shape)
 
 

@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 
 from trading_gpt_v0.config import TRADING_DEFAULTS, TradingSpec
-from trading_gpt_v0.constants import ACTION_FIELDS, ENTRY_ITEMS, MGMT_TYPES, MSL_ITEMS, MTP_ITEMS, SL_ITEMS, TP_ITEMS
+from trading_gpt_v0.constants import (ACTION_FIELDS, ENTRY_ITEMS, MGMT_TYPES, MSL_ITEMS, MTP_ITEMS, N_POS, SL_ITEMS,
+                                      TP_ITEMS)
 from trading_gpt_v0.env import DayData, DayEnv, utility
 
 ATR = 0.001
@@ -16,7 +17,7 @@ def trading(**kw):
     return TradingSpec(**d)
 
 
-def day(rows, n=40, spread=0.0, slippage=0.0, commission=0.0, cand=None):
+def day(rows, n=40, spread=0.0, slippage=0.0, commission=0.0, cand=None, lot_rate=0.0, lot_unit=0.0):
     """rows: {bar: (O, H, L, C)}; other bars are flat at the previous close."""
     O, H, L, C = (np.full(n, 1.1) for _ in range(4))
     last = 1.1
@@ -29,7 +30,8 @@ def day(rows, n=40, spread=0.0, slippage=0.0, commission=0.0, cand=None):
     cu = np.zeros(n, bool) if cand is None else cand
     return DayData(O=O, H=H, L=L, C=C, spread=np.full(n, spread), atr=np.full(n, ATR),
                    levels=np.full((n, 18), np.nan), feats=np.zeros((n, 145), np.float32), cand_up=cu,
-                   cand_dn=np.zeros(n, bool), ts=np.arange(n) * 300, slippage=slippage, commission=commission)
+                   cand_dn=np.zeros(n, bool), ts=np.arange(n) * 300, slippage=slippage, commission=commission,
+                   lot_comm_rate=lot_rate, lot_comm_unit=lot_unit)
 
 
 def act(**kw):
@@ -171,6 +173,42 @@ def test_costs_exact_and_gross_unchanged():
     expected = q * (y - e) - 1e-5 * 1.1 * q - 1e-5 * 1.102 * q
     assert t["pnl_pct"] == pytest.approx(100 * expected)
     assert t["gross_pnl_pct"] == pytest.approx(100 * q * 0.002)
+
+
+def test_lot_commission_exact_and_gross_unchanged():
+    # $2.5 per lot on a dollar-priced pair: 2.5 / 100000 per unit, on the entry fill and on the exit fill
+    rows = {1: (1.1, 1.1, 1.1, 1.1), 2: (1.1, 1.1025, 1.1, 1.1)}
+    env = DayEnv(day(rows, lot_unit=2.5e-5), trading(), "bracket", "flexible")
+    run(env, {0: long_bracket()})
+    t = env.trades[0]
+    q = 0.01 / 0.001  # 1% risk over a 1-ATR stop: 10 units per K (= 1 lot on a 10,000 account)
+    assert t["commission_pct"] == pytest.approx(100 * 2 * q * 2.5e-5)  # 0.05% of K = $5 on $10,000
+    assert t["pnl_pct"] == pytest.approx(100 * (q * 0.002 - 2 * q * 2.5e-5))
+    assert t["gross_pnl_pct"] == pytest.approx(100 * q * 0.002)
+
+
+def test_lot_commission_partial_closes_pay_their_share():
+    # price-scaled per-lot commission (a USD/JPY-style pair): each fill pays units * rate * price
+    rows = {1: (1.1, 1.1, 1.1, 1.1), 2: (1.1, 1.1012, 1.1, 1.1008), 4: (1.1008, 1.1008, 1.0995, 1.1)}
+    env = DayEnv(day(rows, lot_rate=2.5e-5), trading(), "bracket", "flexible")
+    run(env, {0: long_bracket(tp="r1", tpfrac=1)})  # target 1.101 closes 50%; the rest closes at the day's end
+    t = env.trades[0]
+    assert [e["reason"] for e in t["exits"]] == ["tp", "day_end"]
+    q = 10.0
+    fees = q * 2.5e-5 * (1.1 + 0.5 * 1.101 + 0.5 * 1.1)
+    assert t["commission_pct"] == pytest.approx(100 * fees)
+    assert t["pnl_pct"] == pytest.approx(100 * (q * 0.5 * 0.001 - fees))
+
+
+def test_cost_input():
+    env = DayEnv(day({}, spread=0.0002, slippage=0.0001, commission=1e-5, lot_unit=2.5e-5), trading(), "bracket",
+                 "flexible")
+    f = env.pos_features()
+    assert len(f) == N_POS
+    # (spread + 2 slippage + 2 commission per unit) / ATR = (0.0002 + 0.0002 + 2 * (1.1e-5 + 2.5e-5)) / 0.001
+    assert f[20] == pytest.approx(0.472)
+    assert DayEnv(day({}), trading(), "bracket", "flexible").pos_features()[20] == 0.0
+    assert DayEnv(day({}, spread=0.01), trading(), "bracket", "flexible").pos_features()[20] == 5.0
 
 
 def test_rewards_telescope():
