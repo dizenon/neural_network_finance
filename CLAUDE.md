@@ -70,6 +70,11 @@ Pipeline: `sources/*` → `cleaning.py` → `tokenizer.py` → `dataset.py` → 
 
 - Challenge the user whenever you genuinely disagree with a request or decision. Say so plainly and briefly,
   explain why, and offer the alternative. Do this before doing the work, not after.
+- Every design must say not just what to do but exactly how to implement it, leaving no room for ambiguity. The
+  user lowers the reasoning effort for implementation to save tokens, and a lower-effort model may deviate or guess
+  badly wherever the design has a gap. Give exact code, file paths, test contents, expected test counts and commit
+  messages. In `trading_gpt_v0/`, ship tested per-milestone patches and a mechanical §A procedure
+  (`trading_gpt_v0/docs/HANDOFF.md` §11.3).
 - Keep all tests green. Never loosen a threshold or skip a test to get green.
 - The end-to-end tests are the guards against look-ahead: the i.i.d.-token leakage control, plus the causality,
   KV-cache and padding tests.

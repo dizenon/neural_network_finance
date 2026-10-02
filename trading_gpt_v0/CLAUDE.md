@@ -52,8 +52,10 @@ via `backtest.NeuralPolicy`, `baselines.Textbook/RandomTrader/DoNothing`) → `t
 - An addition that is off by default must not change existing results. New layers must not draw random numbers
   when created (`nn.Linear` does; use a zero-created parameter registered last, like `policy.ZeroLinear`). Prove
   it with a small bit-for-bit training comparison before running the slow suite.
-- Designs for this user ship tested per-milestone patches (`docs/patches/`) and a mechanical §A procedure; see
-  HANDOFF §11.3.
+- Every design must say not just what to do but exactly how to implement it, leaving no room for ambiguity: the
+  user lowers the reasoning effort for implementation, and a lower-effort model may deviate or guess badly at any
+  gap. So designs ship tested per-milestone patches (`docs/patches/`) and a mechanical §A procedure; see HANDOFF
+  §11.3.
 - Fill rules stay worst-case (stop before target inside a candle; limit fills at the limit price).
 - Do not import `marketgpt`.
 - Load the `dataviz` skill before writing chart code.
