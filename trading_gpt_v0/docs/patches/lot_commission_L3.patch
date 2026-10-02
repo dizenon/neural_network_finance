@@ -1,0 +1,337 @@
+diff --git a/trading_gpt_v0/CLAUDE.md b/trading_gpt_v0/CLAUDE.md
+index ea7c9f3..dac0747 100644
+--- a/trading_gpt_v0/CLAUDE.md
++++ b/trading_gpt_v0/CLAUDE.md
+@@ -47,6 +47,8 @@ via `backtest.NeuralPolicy`, `baselines.Textbook/RandomTrader/DoNothing`) → `t
+   calibration ladder in DESIGN §16.
+ - `tests/test_tg_causality.py` is the look-ahead guard: features at bar t must not change when later bars are removed.
+ - Changing any feature formula or name requires bumping `FEATURE_VERSION` and rebuilding datasets.
++- The position inputs (`N_POS`, which includes the cost input) are stored in checkpoints as `n_pos`; changing them
++  means retraining every model (older checkpoints are refused).
+ - Fill rules stay worst-case (stop before target inside a candle; limit fills at the limit price).
+ - Do not import `marketgpt`.
+ - Load the `dataviz` skill before writing chart code.
+diff --git a/trading_gpt_v0/README.md b/trading_gpt_v0/README.md
+index 77739ec..69877d2 100644
+--- a/trading_gpt_v0/README.md
++++ b/trading_gpt_v0/README.md
+@@ -126,6 +126,7 @@ Open `models/<model>/eval/test/report.md`. It says, in plain sentences:
+ - how it did against the textbook Rule-Set A, 20 random traders and doing nothing
+ - its worst drop from a peak
+ - the break-even cost
++- with costs on: the result before costs, what the costs took and the cost per round trip
+ - **how it realised the shape**: its favourite entry, stop, target, window and swept pool, and which shape pieces
+   were present in its trades
+ 
+@@ -149,13 +150,33 @@ tgpt pipeline --model gbpusd_flex_mixed
+ 
+ ## Costs
+ 
+-Add to a dataset or model YAML:
++Costs are switched off by default. To switch them on, add a `costs:` line to a model YAML (it then applies to all
++its datasets) or to a dataset YAML (no rebuild needed):
+ 
+ ```yaml
+-costs: {spread_pips: 0.8, slippage_pips: 0.2, commission_rate: 0.000035}
++costs: {spread_pips: 0.8, slippage_pips: 0.2, commission_per_lot: 2.5}
+ ```
+ 
+-Or use `spread_from_data: true` when your file has a spread column (MetaTrader exports do).
++- `spread_pips`: the bid-ask spread; half is paid when a trade opens and half when it closes. Or set
++  `spread_from_data: true` when your file has a spread column (MetaTrader exports do).
++- `slippage_pips`: extra price lost on market orders and stops (not on limit entries or targets).
++- `commission_per_lot`: money per lot, charged **each time an order fills**: when the trade opens and again when it
++  closes (a partial close pays its share). So `2.5` costs 5 per lot for a full round trip; if your broker quotes
++  the round trip, enter half of it. A lot is 100,000 units of the first currency for forex (the `lot_size` column
++  of the universe file).
++- `commission_rate`: a commission as a share of the trade's value, per fill (`0.000035` = 3.50 per 100,000
++  traded). Both kinds of commission can be on together.
++- `commission_currency` (default `USD`): the currency of `commission_per_lot`, normally your account currency.
++  Pairs priced in it (EUR/USD) use the amount as it is; pairs that start with it (USD/JPY) are converted with the
++  pair's own price. For crosses such as EUR/JPY with a dollar commission, add an approximate rate,
++  `commission_fx: {JPY: 150}` (yen per dollar); the tool tells you when one is missing.
++
++On EUR/USD, 2.5 dollars per lot is 0.25 pips each way, 0.5 pips for a round trip.
++
++The model **sees** the costs: on every candle it gets the cost of a round trip compared with the candle size, so it
++can learn to trade less when costs bite. Train with the costs you expect to pay; a model is always evaluated with
++the costs it was trained with. The report then shows the result before costs, how much the costs took (and how
++much of that was commission), and the cost of a round trip in pips next to the break-even cost.
+ 
+ ## All commands
+ 
+@@ -192,5 +213,6 @@ mode run end to end.
+ - No news calendar; no portfolio risk across instruments.
+ - Profit is computed in the instrument's quote currency (conversion ignored for intraday holds).
+ - Live signals rely on you keeping the position file in sync with your broker.
++- Models trained before the cost input was added (Addition 1) must be retrained.
+ 
+ _Backtests on past data. Not financial advice._
+diff --git a/trading_gpt_v0/docs/DESIGN.md b/trading_gpt_v0/docs/DESIGN.md
+index 80d56f1..92e2546 100644
+--- a/trading_gpt_v0/docs/DESIGN.md
++++ b/trading_gpt_v0/docs/DESIGN.md
+@@ -88,6 +88,8 @@ the text below, all deliberate:
+ - **`signal` for `bracket` models with a position** makes a management decision only when the position file has
+   `"event": true`, matching how the environment asks for bracket decisions.
+ - **`raw_interval`** defaults to `1m` for HistData files.
++- **Addition 1 (2026-10): commission per lot, and a cost input for the model.** See `docs/DESIGN_lot_commission.md`,
++  which overrides §5.2 (costs), §9.1, §9.7, §9.11, §9.12, §10 (trunk), §12.5 and §13.4 where they differ.
+ 
+ ---
+ 
+@@ -271,7 +273,7 @@ Loading is strict: unknown keys raise `TGPTError` listing them. `name` must equa
+ | start / end | str / null | `2000-01-01` / null | import filter (dates, UTC) |
+ | split | dict | required | `{train_end, val_end, holdout_mod: 0}`; val_end > train_end |
+ | max_missing_frac | float | 0.2 | days with more forward-filled bars than this are not used as episodes |
+-| costs | dict | `{spread_pips: 0.0, spread_from_data: false, slippage_pips: 0.0, commission_rate: 0.0}` | §9.7 |
++| costs | dict | `{spread_pips: 0.0, spread_from_data: false, slippage_pips: 0.0, commission_rate: 0.0, commission_per_lot: 0.0, commission_currency: USD, commission_fx: {}}` | §9.7; read from the YAML at training time (no rebuild) |
+ | synthetic | dict/null | §6.3c defaults | source=synthetic only |
+ 
+ ### 5.3 Model spec — `configs/models/<name>.yaml` → `ModelSpec`
+@@ -817,9 +819,9 @@ All three are NaN if `t+h` is past the end of the series.
+ - **A close of fraction g** (of the initial units) at raw price y:
+   - `y_eff = y − side·(half + slip_out)`, with `slip_out = slippage` for stop/hard/market/flatten exits and 0
+     for take-profit fills
+-  - `realized += q·g·side·(y_eff − e) − commission_rate·y·q·g`
++  - `realized += q·g·side·(y_eff − e) − fee(y, q·g)`, and the entry fill subtracts `fee(fill, q)`, where
++    `fee(y, u) = u·((commission_rate + lot_comm_rate)·y + lot_comm_unit)` (DESIGN_lot_commission §3)
+   - `φ −= g`, where φ is the open fraction (starts at 1)
+-  - The entry commission `commission_rate·fill·q` is subtracted from `realized` at the fill.
+ - **Open P&L** at price C: `q·φ·side·(C − e)`.
+ - **Trade R** = `(realized + open P&L)/f_eff`.
+ - **Gross P&L** (for the break-even cost) is the same computation with zero costs. It is tracked in parallel.
+@@ -981,6 +983,9 @@ exists and `H_j ≥ TP`: fill the TP at TP for `tpfrac` of φ. The TP is consume
+ - `slippage = slippage_pips·pip_size`.
+ - `commission_rate` is a fraction of notional per fill.
+ - All are 0 by default. A model spec `costs` dict overrides the dataset's.
++- `commission_per_lot` is money per lot per fill in `commission_currency`, converted to the price currency by
++  `lot_commission_terms` (DESIGN_lot_commission §3.2).
++- Dataset costs are read from the dataset YAML when training starts; a `-final` model reuses its parent's costs.
+ 
+ ### 9.8 Day limits and end of day (after B/C of each bar j)
+ - **Daily loss limit.** If the mark-to-market day P&L `P_j ≤ −daily_loss_limit/100`:
+@@ -1019,7 +1024,7 @@ exists and `H_j ≥ TP`: fill the TP at TP for `tpfrac` of φ. The TP is consume
+ - **Management:** `mtype[6]` (§9.5), `msl[8]`, `mslfrac[2]`, `mtp[8]`, `mtpfrac[3]`.
+ - For kinds where they are unused, masks are all-true placeholders.
+ 
+-### 9.11 Position features (20, head input)
++### 9.11 Position features (21, head input)
+ 
+ | # | feature | definition |
+ |---|---|---|
+@@ -1043,6 +1048,7 @@ exists and `H_j ≥ TP`: fill the TP at TP for `tpfrac` of φ. The TP is consume
+ | 18 | `size_norm` | `100·f_eff/max(size_menu)` |
+ | 19 | `cand_up` | |
+ | 20 | `cand_dn` | |
++| 21 | `cost_atr` | (spread + 2·slippage + 2·commission per unit at C)/a, clipped to [0, 5]; 0 with costs off |
+ 
+ Fields that do not apply are 0.
+ 
+@@ -1054,7 +1060,7 @@ Fields that do not apply are 0.
+ | choices | `entry_item`, `size_pct`, `f_eff_pct`, `sl_item`, `slfrac`, `tp_item`, `tpfrac`, `mode` |
+ | prices | `fill`, `e`, `d0` |
+ | exits | `exits` (JSON list of `{bar, price, frac, reason ∈ sl/tp/hard/market/daily_limit/day_end}`) |
+-| result | `R`, `pnl_pct` (100·P&L), `gross_pnl_pct`, `q`, `hold_bars` |
++| result | `R`, `pnl_pct` (100·P&L), `gross_pnl_pct`, `commission_pct`, `q`, `hold_bars` |
+ | pieces at the decision bar | `in_window` (any of the 6), `windows` (names), `bias_any`, `sweep`, `sweep_kinds`, `mss` (last MSS within 24 bars on the side), `fvg` (nearest FVG ok on the side), `chain_stage`, `firm_candidate` |
+ 
+ ## 10. Policy network (`policy.py`)
+@@ -1065,7 +1071,8 @@ Fields that do not apply are 0.
+   0..T−1) → `ln_f` → `h[B,T,d]`.
+ - Weight init as in MarketGPT: N(0, 0.02); `attn.proj`/`mlp.2` use 0.02/√(2·n_layer); zero biases.
+ 
+-**Trunk.** `z = GELU(Lin(dh,dh)(GELU(Lin(d+20+36, dh)(cat[h_t, pos, lv]))))`.
++**Trunk.** `z = GELU(Lin(dh,dh)(GELU(Lin(d+20+36, dh)(cat[h_t, pos[:20], lv]) + cost_in(pos[20]))))`, where
++`cost_in` is a `ZeroLinear(1, dh)`: weight created as zeros, created last (DESIGN_lot_commission §4).
+ 
+ **Heads** (Linear on z unless noted; side `s ∈ {long, short}` has its own copy):
+ 
+@@ -1233,13 +1240,14 @@ For `it` in 0..iters−1:
+ 
+ ### 12.5 Checkpoints and card
+ - **`best.pt`** contains:
+-  - `model_state`, `arch`, `model_spec`, `trading` (resolved), `costs` (resolved per dataset)
++  - `model_state`, `arch`, `model_spec`, `trading` (resolved), `costs` (resolved per dataset), `n_pos`
+   - `feature_version`, `feature_names`, `detector`
+   - `datasets`: `[{name, weight, spec (full dict), symbols: {symbol: [asset_class, pip_size, lot_size]}}]`
+   - `iter`, `best_val_utility`
+ - **`last.pt`** has the same, plus `optimizer_state`, `stage`, `stage_step`, `bad`, `best`, `best_iter`,
+   `np_rng_state` and `torch_rng_state`.
+ - **`--resume`** continues from the saved stage and step.
++- Loading a checkpoint whose `n_pos` differs from `N_POS` raises `TGPTError` (retrain).
+ - Load with `weights_only=False`: local, trusted files only.
+ - **After training:**
+   1. Reload `best.pt`.
+@@ -1345,6 +1353,10 @@ Required sentences, per dataset/group:
+ - *"Its worst drop from a peak was {dd:.1f}% of capital."*
+ - *"Costs used: {costs}. The average trade earned {be:.2f} pips before costs, so a round-trip cost above
+   {be:.2f} pips would erase the profit."*
++- When the average trade lost money before costs: *"Even before costs the average trade lost {x:.2f} pips, so there
++  was no profit for costs to erase."*
++- With costs on and at least one trade: *"Before costs the model made {gross:+.1f}%; costs took {cost:.1f}% of
++  capital, of which commission {comm:.1f}%. A round trip cost {c:.2f} pips on average (commission {m:.2f} pips)."*
+ - **Realisation:** *"Most used entry: {item} ({p}%). Most used stop: … Most used target: … Most traded window: …
+   Most swept pool: …"*
+ - **Flexible only:** a table of piece presence (trades vs all opportunities), plus the sentence *"Pieces the model
+diff --git a/trading_gpt_v0/docs/DESIGN_lot_commission.md b/trading_gpt_v0/docs/DESIGN_lot_commission.md
+index f4449c2..8b4f84f 100644
+--- a/trading_gpt_v0/docs/DESIGN_lot_commission.md
++++ b/trading_gpt_v0/docs/DESIGN_lot_commission.md
+@@ -1,7 +1,6 @@
+ # Addition 1 — commission per lot, and the model sees costs
+ 
+-**Status:** designed on 2026-10-02; **not implemented yet**. Implement it when the user says "implement", by
+-following **§A exactly**.
++**Status:** implemented as milestones L1–L3. The patches in `docs/patches/` are kept as a record.
+ 
+ **This document holds two things:**
+ - **§A, the procedure.** It is mechanical: apply three ready patches, run the tests, commit and push.
+diff --git a/trading_gpt_v0/docs/HANDOFF.md b/trading_gpt_v0/docs/HANDOFF.md
+index a3bdebd..74a63f2 100644
+--- a/trading_gpt_v0/docs/HANDOFF.md
++++ b/trading_gpt_v0/docs/HANDOFF.md
+@@ -29,12 +29,11 @@ For the older sibling project, MarketGPT (the repo root), read `docs/HANDOFF.md`
+   - It **never imports `marketgpt`**. Useful MarketGPT code was ported with `# Adapted from marketgpt/...`
+     comments.
+ - **Tests (run from `trading_gpt_v0/`):**
+-  - 52 fast tests: `python -m pytest`, about 25 s.
++  - 62 fast tests: `python -m pytest`, about 25 s.
+   - 5 slow end-to-end tests: `python -m pytest -m slow`, **about 45 min**. All green.
+ - **Only verified on synthetic data.** The sandbox blocks market-data hosts. No real-market model exists yet.
+-- **Current work: Addition 1** (commission per lot, plus a cost input the model sees).
+-  - It is designed in `docs/DESIGN_lot_commission.md`, with ready-to-apply patches in `docs/patches/`.
+-  - It is **not implemented yet.** When the user says "implement", follow that document's §A exactly.
++- **Addition 1** (commission per lot, plus a cost input the model sees) is **implemented**.
++  - The design is `docs/DESIGN_lot_commission.md`; the patches in `docs/patches/` are kept as a record.
+ - **The user's second addition** is not described yet. Ask about it after Addition 1. Do not assume.
+ 
+ ## 2. The user: how to work with them
+@@ -121,8 +120,8 @@ For the older sibling project, MarketGPT (the repo root), read `docs/HANDOFF.md`
+    - Mid-design they added: *"make sure that the design does not just tell what to do but also how to implement it
+      exactly leaving no room for ambiguity, since i will have a lower effort model implement the design"*. Hence
+      the exact code and the per-milestone patches.
+-   - The design was prototyped in a scratch copy (all fast tests passed) and committed. Implementation waits for
+-     "implement".
++   - The design was prototyped in a scratch copy (all fast tests passed) and committed.
++   - It was then implemented as milestones L1–L3 by applying the patches.
+ 
+ ## 4. The user's strategy: Rule-Set A (verbatim)
+ 
+@@ -247,8 +246,13 @@ tgpt signal / replay / compare / models list / pipeline / new-dataset / new-mode
+   - Each trade has a **hard stop** so its total loss ≤ 1.5 × `f_eff` (recomputed after partial closes).
+   - A 3% daily loss flattens and blocks further entries that day.
+   - Everything is flat at the calendar's last bar.
+-- **Costs:** half-spread on every fill; slippage on market and stop fills; commission × notional. Gross P&L is
+-  tracked too. All costs are zero by default.
++- **Costs:** half-spread on every fill; slippage on market and stop fills; commission × notional
++  (`commission_rate`) and/or money per lot per side (`commission_per_lot`).
++  - The per-lot amount is converted to the price currency: X/USD as is, USD/X by the price, crosses by
++    `commission_fx`.
++  - Gross P&L is tracked too, and the trade log has `commission_pct`.
++  - All costs are zero by default.
++  - Dataset costs are read from the dataset YAML at training time.
+ - **Reward:** the per-bar change of `u(P) = (100/L)·ln(1+L·P)`, with L = caution = 10 and P = the day's P&L as a
+   fraction of K. Rewards telescope to `u(P_day)`.
+ 
+@@ -271,7 +275,9 @@ tgpt signal / replay / compare / models list / pipeline / new-dataset / new-mode
+ 
+ **Policy** (`policy.py`)
+ - A causal transformer encoder: Linear(145→d) + asset-class embedding + RoPE blocks (ported from MarketGPT).
+-- A trunk on h ⊕ position features (20) ⊕ level features (36).
++- A trunk on h ⊕ position features (the first 20) ⊕ level features (36). The 21st position feature, `cost_atr`
++  (round-trip cost ÷ ATR), enters through its own zero-start layer `cost_in` (`ZeroLinear`), so with costs off
++  training is bit-for-bit identical to before Addition 1.
+ - Masked categorical heads sampled in a fixed order; side-specific entry heads. Every model has every head.
+ - **Presets:**
+ 
+@@ -315,21 +321,21 @@ tgpt signal / replay / compare / models list / pipeline / new-dataset / new-mode
+ | module | key entry points |
+ |---|---|
+ | `constants.py` | menus, `ACTION_FIELDS` and `A` (field → index), `WINDOW_NAMES`, `POOL_KINDS`, `BIAS_RULES`, `DETECTOR`, `scaled_detector(interval)`, `TGPTError` |
+-| `config.py` | `DatasetSpec`, `ModelSpec`, `ArchSpec`, `TrainSpec`, `TradingSpec`; `load_dataset_spec(name)`, `load_model_spec(name)`, `dataset_spec_from_dict`, `model_spec_from_dict`, `resolve_arch(spec, interval)`, `resolve_train`, `resolve_trading`, `resolve_costs`; `TRADING_DEFAULTS`, `TRAIN_DEFAULTS`, `PRESETS`, `COSTS_DEFAULT` (strict YAML) |
++| `config.py` | `DatasetSpec`, `ModelSpec`, `ArchSpec`, `TrainSpec`, `TradingSpec`; `load_dataset_spec(name)`, `load_model_spec(name)`, `dataset_spec_from_dict`, `model_spec_from_dict`, `resolve_arch(spec, interval)`, `resolve_train`, `resolve_trading`, `resolve_costs(spec, ds_costs)`, `dataset_costs(name, built_costs)`; `TRADING_DEFAULTS`, `TRAIN_DEFAULTS`, `PRESETS`, `COSTS_DEFAULT` (strict YAML) |
+ | `timeutil.py` | `to_utc(values, data_tz)`, `session_clock(ts_utc, calendar) -> (minute, label, keep)`, `day_grid(label, calendar, interval_min)`, `label_to_date`, `date_to_label` |
+ | `sources/` | `get_source(name).import_data(spec, force)`, `csv_import.parse_file(path, fmt, data_tz, spread_scale)`, `csv_import.read_raw(path)`, `synthetic.generate_series(i, cfg)`, `binance.fetch_symbol(...)` |
+ | `cleaning.py` | `prepare_bars(df, spec, live=False) -> Bars` (arrays + `days` DataFrame) |
+ | `detectors.py` | `compute_shape(bars, spec, det) -> dict` (raw per-side outputs) |
+ | `features.py` | `build_features(bars, spec) -> {features, levels, atr, aux}`, `FEATURE_NAMES`/`FI`, `LEVEL_NAMES`/`LI` |
+ | `dataset.py` | `build_dataset(name)`, `load_dataset(name) -> TGDataset` (`.days`, `.a[...]` mmaps, `.series`, `.day_rows(splits)`), `series_arrays(bars, spec)`, `DaySampler`, `val_subset`, `make_windows(picks, datasets, prefix_bars)` |
+-| `env.py` | `make_day(arrays, start, end, trading, costs, pip, …) -> DayData`, `DayEnv(day, trading, management, shape)` with `.kind() .observe() .masks() .step(action) .day_pnl .trades`, `utility(P, caution)`, `firm_candidates(feats, trading)` |
++| `env.py` | `make_day(arrays, start, end, trading, costs, pip, …, asset_class, lot_size) -> DayData`, `DayEnv(day, trading, management, shape)` with `.kind() .observe() .masks() .step(action) .round_trip_cost(i) .day_pnl .trades`, `utility(P, caution)`, `firm_candidates(feats, trading)`, `fx_pair(symbol)`, `lot_commission_terms(costs, symbol, asset_class, lot_size)`, `check_lot_commission(datasets, costs_list)` |
+ | `policy.py` | `TradingPolicy(arch, n_sizes)` with `.encode(x, asset_id)`, `.run_heads(h, pos, lv, masks, kinds, style, actions=None, greedy=False, gen=None) -> (actions, logp, entropy, value)`, `.aux(h)` |
+ | `baselines.py` | `Textbook(management)`, `RandomTrader(management, p_enter, seed)`, `DoNothing()`, `blank(n)` |
+ | `backtest.py` | `run_days(policy, datasets, picks, trading, management, shape, costs_list, record=False) -> DayRun(daily, trades, opportunities, entries, records, rewards)`, `NeuralPolicy(model, management, device, greedy=True)`, `apply_kill_switch(daily, trades, max_dd)` |
+ | `ppo.py` | `gae`, `rollout`, `ppo_update`, `pretrain_step`, `collect_demos`, `bc_step` |
+ | `train.py` | `train_model(name, resume, overwrite, final, iters, device)`, `resolve_device`, `Context` |
+-| `registry.py` | `load_policy(name, device) -> (model, ckpt)` (ckpt has `trading`, `costs`, `management`, `shape`, `datasets[].spec`), `read_card`, `write_card`, `list_models` |
+-| `metrics.py` | `wilson`, `max_drawdown`, `profit_factor`, `break_even_pips`, `block_bootstrap_ci`, `paired_diff_ci`, `daily_metrics`, `trade_metrics` |
++| `registry.py` | `load_policy(name, device) -> (model, ckpt)` (ckpt has `trading`, `costs`, `management`, `shape`, `datasets[].spec`, `n_pos`), `check_n_pos`, `read_card`, `write_card`, `list_models` |
++| `metrics.py` | `wilson`, `max_drawdown`, `profit_factor`, `break_even_pips`, `cost_pips`, `block_bootstrap_ci`, `paired_diff_ci`, `daily_metrics`, `trade_metrics` |
+ | `evaluate.py` | `evaluate_model(name, split, device) -> out_dir`, `compare_models(names, split)` |
+ | `signal.py` | `run_signal(model, csv, position=None, …)`, `run_replay(model, csv, start, end, …)`, `MemDataset` (one in-memory series shaped like `TGDataset`) |
+ | `plots.py` | `plot_training_curves`, `plot_equity`, `plot_r_hist`, `plot_monthly`, `plot_realization`, `plot_pieces`, `plot_trade` (reference palette: blue model, orange textbook, aqua random) |
+@@ -414,6 +420,17 @@ arrays = series_arrays(bars, spec)       # features [N,145], levels [N,18], atr,
+   imitation, validation utility −0.124).
+ - The card says "did not beat doing nothing on validation", but **nothing forces it to stand aside** (see §10).
+ 
++**Current reference: the rerun of 2026-10-02.**
++- **What it was:** the full slow suite on the Addition 1 code. Zero-cost training is bit-for-bit the earlier code's.
++  The figures above came from an earlier session.
++- **Planted edge:**
++  - best validation 0.3705 at iteration 300
++  - test **+103.9%**, with a 95% range per day of +0.151% to +0.426%, over 358 trades
++  - the textbook made +33.9% and the median random trader −8.7%
++- **No edge:**
++  - test −11.5%, with a 95% range per day of −0.063% to −0.011%, over 172 trades; the textbook made −36.6%
++  - the card again says "did not beat doing nothing on validation"
++
+ ## 9. Invariants — do not break these
+ 
+ - **Tests stay green.** Never loosen a threshold or skip a test. If the planted-edge test fails, follow DESIGN
+@@ -432,6 +449,8 @@ arrays = series_arrays(bars, spec)       # features [N,145], levels [N,18], atr,
+   trading_gpt_v0.
+ - Load the `dataviz` skill before any chart code. Checkpoints load with `weights_only=False` (local trusted files
+   only).
++- **Position inputs.** `N_POS` (21, including the cost input) is stored in checkpoints as `n_pos`. Changing the
++  position inputs means retraining every model; older checkpoints are refused.
+ 
+ ## 10. Known limitations, gaps and quirks (honest list)
+ 
+@@ -461,6 +480,15 @@ arrays = series_arrays(bars, spec)       # features [N,145], levels [N,18], atr,
+   - One position per instrument; no adding to a position; flat at the end of the day.
+   - No news calendar; no portfolio risk across instruments.
+   - P&L is in the quote currency (currency conversion ignored).
++- **Commission and costs:**
++  - Crosses convert the per-lot commission with one fixed `commission_fx` rate.
++  - A model is evaluated only with the costs it was trained with.
++  - `signal`/`replay` take the symbol, pip size and lot size from the file name. Name files after the symbol
++    (`EURUSD.csv`), otherwise the dataset defaults apply.
++- **The planted-edge test depends on luck in the starting weights.** A prototype that shifted the random
++  initialisation (costs off, nothing else changed) made +43% instead of +89.9% on the test days and failed the test
++  (daily range −0.009% to +0.26%). The current code keeps the initialisation unchanged, so the test passes as
++  before. A sturdier test (several seeds, or more iterations) is a possible follow-up.
+ - **Kill switch and replay quirks:**
+   - The 20% drawdown kill switch is applied after the fact in backtests (exact, because sizing uses a fixed K).
+   - `replay` marks every day of the file as "test".
+@@ -470,10 +498,7 @@ arrays = series_arrays(bars, spec)       # features [N,145], levels [N,18], atr,
+ 
+ ## 11. Starting the next piece of work (the user's additions)
+ 
+-0. **Addition 1 is designed but not implemented.** When the user says "implement", follow
+-   `docs/DESIGN_lot_commission.md` §A step by step: apply each patch, run the tests, commit and push.
+-   - Its last milestone updates this file.
+-   - Then ask about the user's second addition, using the steps below.
++0. **Addition 1 is implemented.** Next, ask about the user's second addition, using the steps below.
+ 1. **Ask what the addition is**, and what decision or outcome it should support. Use AskUserQuestion with 2–4
+    plain-English options when the choices are real. Expect a rich "Other" answer that reshapes things, and fold
+    it in.
+@@ -503,7 +528,7 @@ arrays = series_arrays(bars, spec)       # features [N,145], levels [N,18], atr,
+ 
+ ```bash
+ pip install -e ".[dev]"
+-python -m pytest                                         # 52 fast tests, ~25 s
++python -m pytest                                         # 62 fast tests, ~25 s
+ python -m pytest -m slow                                 # 5 end-to-end tests, ~45 min
+ python -m pytest tests/test_tg_env.py::test_partial_stop_and_hard_ceiling   # one test
+ python -m pytest -m slow -k smoke                        # one slow group (needs -m slow)

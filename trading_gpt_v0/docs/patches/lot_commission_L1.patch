@@ -1,0 +1,710 @@
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/backtest.py b/trading_gpt_v0/src/trading_gpt_v0/backtest.py
+index f2be4e0..75fb16d 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/backtest.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/backtest.py
+@@ -58,7 +58,8 @@ def env_for(ds, row: int, trading, management: str, shape: str, costs: dict) ->
+     first, n = int(day["first"]), int(day["n"])
+     sid = int(day["series"])
+     ser = ds.series[sid]
+-    d = make_day(ds.a, first, first + n, trading, costs, ser["pip_size"], ser["symbol"], int(day["label"]), sid)
++    d = make_day(ds.a, first, first + n, trading, costs, ser["pip_size"], ser["symbol"], int(day["label"]), sid,
++                 asset_class=ser["asset_class"], lot_size=ser["lot_size"])
+     return DayEnv(d, trading, management, shape)
+ 
+ 
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/config.py b/trading_gpt_v0/src/trading_gpt_v0/config.py
+index 8b63597..f904f09 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/config.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/config.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import copy
+ import dataclasses
+ import datetime as dt
++import math
+ import re
+ from dataclasses import asdict, dataclass, field
+ from pathlib import Path
+@@ -34,7 +35,9 @@ from .constants import (
+ 
+ CALENDAR_DEFAULT = dict(session_tz="America/New_York", day_start="17:00", day_end="17:00",
+                         trading_weekdays=[0, 1, 2, 3, 4])
+-COSTS_DEFAULT = dict(spread_pips=0.0, spread_from_data=False, slippage_pips=0.0, commission_rate=0.0)
++COSTS_DEFAULT = dict(spread_pips=0.0, spread_from_data=False, slippage_pips=0.0, commission_rate=0.0,
++                     commission_per_lot=0.0, commission_currency="USD", commission_fx={})
++COST_NUMBERS = ("spread_pips", "slippage_pips", "commission_rate", "commission_per_lot")
+ SYNTHETIC_DEFAULT = dict(n_series=4, n_days=520, start="2021-01-04", seed=0, sigma_base=0.0004,
+                          price0=1.10)
+ PLANT_DEFAULT = dict(enabled=True, strength=0.3, pool="london", window=["07:00", "10:00"], horizon=36)
+@@ -108,7 +111,7 @@ class DatasetSpec:
+     start: str = "2000-01-01"
+     end: str | None = None
+     max_missing_frac: float = 0.2
+-    costs: dict = field(default_factory=lambda: dict(COSTS_DEFAULT))
++    costs: dict = field(default_factory=lambda: copy.deepcopy(COSTS_DEFAULT))
+     synthetic: dict | None = None
+ 
+     @property
+@@ -243,6 +246,32 @@ def _merge(defaults: dict, given: dict | None, where: str) -> dict:
+     return out
+ 
+ 
++def _number(v) -> bool:
++    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
++
++
++def _check_costs(c: dict, where: str) -> dict:
++    """Validate a merged costs dict in place (DESIGN_lot_commission §2) and return it."""
++    for k in COST_NUMBERS:
++        if not _number(c[k]) or c[k] < 0:
++            raise TGPTError(f"{where}: {k} must be a number >= 0")
++        c[k] = float(c[k])
++    if not isinstance(c["spread_from_data"], bool):
++        raise TGPTError(f"{where}: spread_from_data must be true or false")
++    ccy = c["commission_currency"]
++    if not isinstance(ccy, str) or not re.fullmatch(r"[A-Z]{3}", ccy):
++        raise TGPTError(f"{where}: commission_currency must be a 3-letter code such as USD")
++    fx = c["commission_fx"]
++    if not isinstance(fx, dict):
++        raise TGPTError(f"{where}: commission_fx must be a mapping such as {{JPY: 150}}")
++    for k, v in fx.items():
++        if not (isinstance(k, str) and re.fullmatch(r"[A-Z]{3}", k)) or not _number(v) or v <= 0:
++            raise TGPTError(f"{where}: commission_fx entries look like JPY: 150 (units of that currency per 1 "
++                            f"{ccy}); got {k!r}: {v!r}")
++    c["commission_fx"] = {k: float(v) for k, v in fx.items()}
++    return c
++
++
+ def parse_hhmm(s: str) -> int:
+     m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(s))
+     if not m:
+@@ -313,7 +342,7 @@ def dataset_spec_from_dict(d: dict, stem: str | None = None) -> DatasetSpec:
+             if parse_hhmm(a) >= parse_hhmm(b):
+                 raise TGPTError(f"{where}.{attr}.{k}: start must be before end")
+         setattr(spec, attr, {k: list(val[k]) for k in names})
+-    spec.costs = _merge(COSTS_DEFAULT, spec.costs, f"{where}.costs")
++    spec.costs = _check_costs(_merge(COSTS_DEFAULT, spec.costs, f"{where}.costs"), f"{where}.costs")
+     if spec.source == "synthetic":
+         syn = dict(spec.synthetic or {})
+         plant = _merge(PLANT_DEFAULT, syn.pop("plant", None), f"{where}.synthetic.plant")
+@@ -363,7 +392,7 @@ def model_spec_from_dict(d: dict, stem: str | None = None) -> ModelSpec:
+     _check_keys(spec.training, {f.name for f in dataclasses.fields(TrainSpec)}, f"{where}.training")
+     resolve_trading(spec)
+     if spec.costs is not None:
+-        spec.costs = _merge(COSTS_DEFAULT, spec.costs, f"{where}.costs")
++        spec.costs = _check_costs(_merge(COSTS_DEFAULT, spec.costs, f"{where}.costs"), f"{where}.costs")
+     return spec
+ 
+ 
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/constants.py b/trading_gpt_v0/src/trading_gpt_v0/constants.py
+index 8e280ba..9005b1a 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/constants.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/constants.py
+@@ -35,8 +35,12 @@ DATA_DIR, MODELS_DIR, RUNS_DIR, SIGNALS_DIR, CONFIG_DIR = "data", "models", "run
+ 
+ N_FEATURES = 145
+ N_LEVELS = 18
+-N_POS = 20
++N_POS = 21  # position features (§9.11) + the cost input (DESIGN_lot_commission §4)
+ N_LV = 36
++# Currency codes recognised inside forex symbols, to convert a per-lot commission (DESIGN_lot_commission §3).
++CURRENCIES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "SEK", "NOK", "DKK", "SGD", "HKD", "CNH",
++              "CNY", "MXN", "ZAR", "TRY", "PLN", "HUF", "CZK", "ILS", "RUB", "INR", "KRW", "BRL", "THB", "XAU",
++              "XAG", "XPT", "XPD")
+ 
+ 
+ class TGPTError(Exception):
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/env.py b/trading_gpt_v0/src/trading_gpt_v0/env.py
+index ef36d9e..6bb7821 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/env.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/env.py
+@@ -6,13 +6,16 @@ trade side s = +1 (long) or -1 (short): "adverse" means s*(price - level) <= 0.
+ 
+ from __future__ import annotations
+ 
++import logging
+ import math
++import re
+ from dataclasses import dataclass
+ 
+ import numpy as np
+ 
+ from .constants import (
+     A,
++    CURRENCIES,
+     ENTRY_ITEMS,
+     MGMT_TYPES,
+     MSL_ITEMS,
+@@ -25,9 +28,12 @@ from .constants import (
+     TP_FRACS,
+     TP_ITEMS,
+     WINDOW_NAMES,
++    TGPTError,
+ )
+ from .features import FI, LI
+ 
++log = logging.getLogger(__name__)
++
+ SIDE_PREFIX = {1: "up", -1: "dn"}
+ LONG, SHORT = 1, 2  # type head indices (0 = none)
+ STOP_REASONS = ("sl", "hard", "market", "daily_limit", "day_end")
+@@ -60,6 +66,8 @@ class DayData:
+     pip: float = 0.0001
+     series: int = 0
+     n_grid: int = 0      # calendar length of the day (the live day may have fewer bars so far)
++    lot_comm_rate: float = 0.0  # per-lot commission that scales with price (fraction of notional per fill)
++    lot_comm_unit: float = 0.0  # per-lot commission per unit, in price units, per fill
+ 
+     @property
+     def n(self) -> int:
+@@ -84,8 +92,57 @@ def firm_candidates(feats: np.ndarray, trading) -> tuple[np.ndarray, np.ndarray]
+     return out[0], out[1]
+ 
+ 
++def fx_pair(symbol: str):
++    """(base, quote) of a forex symbol such as EURUSD, eurusd_5m or DAT_ASCII_USDJPY_M1; None if none is found."""
++    s = re.sub("[^A-Z]", "", str(symbol).upper())
++    for k in range(len(s) - 5):
++        base, quote = s[k:k + 3], s[k + 3:k + 6]
++        if base in CURRENCIES and quote in CURRENCIES and base != quote:
++            return base, quote
++    return None
++
++
++def lot_commission_terms(costs: dict, symbol: str, asset_class: str, lot_size: float,
++                         warn: bool = False) -> tuple[float, float]:
++    """The per-lot commission of one instrument as (lot_comm_rate, lot_comm_unit), in its price currency.
++
++    A fill of u units (per K) at price y pays u * (lot_comm_rate * y + lot_comm_unit) on top of the percentage
++    commission (DESIGN_lot_commission §3).
++    """
++    c = float(costs.get("commission_per_lot", 0.0))
++    if c <= 0:
++        return 0.0, 0.0
++    per_unit = c / float(lot_size)
++    if asset_class != "fx":
++        return 0.0, per_unit
++    pair = fx_pair(symbol)
++    if pair is None:
++        if warn:
++            log.warning("%s: no currency pair found in the symbol; commission_per_lot is taken to be in its price "
++                        "currency", symbol)
++        return 0.0, per_unit
++    base, quote = pair
++    ccy = costs.get("commission_currency", "USD")
++    if quote == ccy:
++        return 0.0, per_unit
++    if base == ccy:
++        return per_unit, 0.0
++    fx = costs.get("commission_fx") or {}
++    if quote in fx:
++        return 0.0, per_unit * float(fx[quote])
++    raise TGPTError(f"{symbol} is priced in {quote} but commission_per_lot is in {ccy}: add "
++                    f"commission_fx: {{{quote}: <{quote} per 1 {ccy}>}} to the costs")
++
++
++def check_lot_commission(datasets, costs_list) -> None:
++    """Fail before any work starts if a per-lot commission cannot be converted for some instrument."""
++    for ds, c in zip(datasets, costs_list):
++        for s in ds.series:
++            lot_commission_terms(c, s["symbol"], s["asset_class"], s["lot_size"], warn=True)
++
++
+ def make_day(arrays: dict, start: int, end: int, trading, costs: dict, pip: float, symbol="", label=0,
+-             series=0) -> DayData:
++             series=0, asset_class: str = "fx", lot_size: float = 100000.0) -> DayData:
+     """Slice one day [start, end) of series arrays (dataset mmaps or live arrays) into a DayData."""
+     sl = slice(start, end)
+     feats = np.asarray(arrays["features"][sl], dtype=np.float32)
+@@ -94,18 +151,20 @@ def make_day(arrays: dict, start: int, end: int, trading, costs: dict, pip: floa
+     spread = np.where(np.isfinite(raw_spread), raw_spread, const) if costs["spread_from_data"] else \
+         np.full(end - start, const)
+     cu, cd = firm_candidates(feats, trading)
++    lot_rate, lot_unit = lot_commission_terms(costs, symbol, asset_class, lot_size)
+     return DayData(O=np.asarray(arrays["open"][sl], dtype=float), H=np.asarray(arrays["high"][sl], dtype=float),
+                    L=np.asarray(arrays["low"][sl], dtype=float), C=np.asarray(arrays["close"][sl], dtype=float),
+                    spread=spread, atr=np.asarray(arrays["atr"][sl], dtype=float),
+                    levels=np.asarray(arrays["levels"][sl], dtype=float), feats=feats, cand_up=cu, cand_dn=cd,
+                    ts=np.asarray(arrays["ts"][sl]), slippage=costs["slippage_pips"] * pip,
+                    commission=costs["commission_rate"], symbol=symbol, label=label, pip=pip, series=series,
+-                   n_grid=int(arrays["n_grid"][start]))
++                   n_grid=int(arrays["n_grid"][start]), lot_comm_rate=lot_rate, lot_comm_unit=lot_unit)
+ 
+ 
+ class Position:
+     __slots__ = ("side", "fill", "e", "d0", "q", "f_eff", "f_req", "phi", "realized", "gross", "sl", "tp", "hard",
+-                 "initial_sl", "mode", "emergency", "bars", "fill_bar", "decision_bar", "items", "pieces", "exits")
++                 "initial_sl", "mode", "emergency", "bars", "fill_bar", "decision_bar", "items", "pieces", "exits",
++                 "fees")
+ 
+ 
+ class DayEnv:
+@@ -309,6 +368,7 @@ class DayEnv:
+         f[16] = float(self._entries_allowed())
+         f[18] = float(self.d.cand_up[i])
+         f[19] = float(self.d.cand_dn[i])
++        f[20] = np.clip(self.round_trip_cost(i) / a, 0, 5)
+         return f
+ 
+     def lv_features(self) -> np.ndarray:
+@@ -329,6 +389,17 @@ class DayEnv:
+ 
+     # ------------------------------------------------------------------ money
+ 
++    def _fee(self, price: float, units: float) -> float:
++        """Commission of a fill of `units` (per K) at `price`, as a fraction of K: percentage + per lot."""
++        d = self.d
++        return units * ((d.commission + d.lot_comm_rate) * price + d.lot_comm_unit)
++
++    def round_trip_cost(self, i: int) -> float:
++        """Cost of opening and closing one unit around bar i's close, in price units: the spread, slippage on
++        both sides and commission on both sides (DESIGN_lot_commission §4)."""
++        d = self.d
++        return float(d.spread[i] + 2 * d.slippage + 2 * self._fee(d.C[i], 1.0))
++
+     def mark(self, price: float) -> float:
+         P = self.closed_pnl
+         if self.pos is not None:
+@@ -413,7 +484,8 @@ class DayEnv:
+         pos.f_req = o["f_req"]
+         pos.e = price + s * (half + (self.d.slippage if market else 0.0))
+         pos.phi = 1.0
+-        pos.realized = -self.d.commission * price * pos.q
++        pos.fees = self._fee(price, pos.q)
++        pos.realized = -pos.fees
+         pos.gross = 0.0
+         pos.sl, pos.tp = o["sl"], o["tp"]
+         pos.initial_sl = S
+@@ -440,7 +512,9 @@ class DayEnv:
+             g = p.phi
+         slip = self.d.slippage if reason in STOP_REASONS else 0.0
+         y_eff = y - p.side * (self.d.spread[j] / 2 + slip)
+-        p.realized += p.q * g * p.side * (y_eff - p.e) - self.d.commission * y * p.q * g
++        fee = self._fee(y, p.q * g)
++        p.realized += p.q * g * p.side * (y_eff - p.e) - fee
++        p.fees += fee
+         p.gross += p.q * g * p.side * (y - p.fill)
+         p.phi -= g
+         p.exits.append(dict(bar=int(j), price=float(y), frac=float(g), reason=reason))
+@@ -457,7 +531,8 @@ class DayEnv:
+                    decision_bar=int(p.decision_bar), fill_bar=int(p.fill_bar), exit_bar=int(j),
+                    fill_ts=int(self.d.ts[p.fill_bar]), fill=float(p.fill), e=float(p.e), d0=float(p.d0),
+                    f_eff_pct=100 * p.f_eff, q=float(p.q), R=float(p.realized / p.f_eff),
+-                   pnl_pct=100 * p.realized, gross_pnl_pct=100 * p.gross, hold_bars=int(j - p.fill_bar),
++                   pnl_pct=100 * p.realized, gross_pnl_pct=100 * p.gross, commission_pct=100 * p.fees,
++                   hold_bars=int(j - p.fill_bar),
+                    exits=list(p.exits), partial=len(p.exits) > 1)
+         rec.update(p.items)
+         rec.update(p.pieces)
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/evaluate.py b/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
+index 722fb09..770e727 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
+@@ -132,12 +132,22 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
+     return out
+ 
+ 
++def _costs_on(c: dict) -> bool:
++    return bool(c["spread_pips"] > 0 or c["spread_from_data"] or c["slippage_pips"] > 0 or c["commission_rate"] > 0
++                or c["commission_per_lot"] > 0)
++
++
+ def _costs_text(costs) -> str:
+     c = costs[0] if isinstance(costs, list) else costs
+-    if not any(float(v) for k, v in c.items() if k != "spread_from_data") and not c.get("spread_from_data"):
++    if not _costs_on(c):
+         return "none (switched off — results look better than real trading would)"
+-    return (f"spread {c['spread_pips']} pips{' (from data)' if c['spread_from_data'] else ''}, "
+-            f"slippage {c['slippage_pips']} pips, commission {c['commission_rate']} of notional per fill")
++    parts = [f"spread {c['spread_pips']:g} pips{' (from data)' if c['spread_from_data'] else ''}",
++             f"slippage {c['slippage_pips']:g} pips"]
++    if c["commission_rate"] > 0:
++        parts.append(f"commission {c['commission_rate']:g} of notional per fill")
++    if c["commission_per_lot"] > 0:
++        parts.append(f"commission {c['commission_per_lot']:g} {c['commission_currency']} per lot per side")
++    return ", ".join(parts)
+ 
+ 
+ def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, ds) -> dict:
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/policy.py b/trading_gpt_v0/src/trading_gpt_v0/policy.py
+index 2cf6645..9fe7a35 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/policy.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/policy.py
+@@ -63,6 +63,18 @@ class Block(nn.Module):
+         return x + self.drop(self.mlp(self.ln2(x)))
+ 
+ 
++class ZeroLinear(nn.Module):
++    """y = x @ weight.T with the weight created as zeros: building it draws no random numbers, unlike nn.Linear,
++    whose constructor always draws an initialisation (DESIGN_lot_commission §4)."""
++
++    def __init__(self, n_in: int, n_out: int):
++        super().__init__()
++        self.weight = nn.Parameter(torch.zeros(n_out, n_in))
++
++    def forward(self, x):
++        return F.linear(x, self.weight)
++
++
+ class TradingPolicy(nn.Module):
+     def __init__(self, arch: ArchSpec, n_sizes: int):
+         super().__init__()
+@@ -73,7 +85,10 @@ class TradingPolicy(nn.Module):
+         self.drop = nn.Dropout(arch.dropout)
+         self.blocks = nn.ModuleList([Block(arch) for _ in range(arch.n_layer)])
+         self.ln_f = nn.LayerNorm(d)
+-        self.trunk = nn.Sequential(nn.Linear(d + N_POS + N_LV, dh), nn.GELU(), nn.Linear(dh, dh), nn.GELU())
++        # The trunk sees the position features except the last one, the cost input; that enters through its own
++        # zero-start layer (cost_in, created last), so with costs off the model is exactly the pre-cost model, from
++        # its initial weights on (DESIGN_lot_commission §4).
++        self.trunk = nn.Sequential(nn.Linear(d + N_POS - 1 + N_LV, dh), nn.GELU(), nn.Linear(dh, dh), nn.GELU())
+         self.type_head = nn.Linear(dh, 3)
+         self.value_head = nn.Linear(dh, 1)
+         self.entry = nn.ModuleList([nn.Linear(dh, 8) for _ in range(2)])
+@@ -89,6 +104,7 @@ class TradingPolicy(nn.Module):
+         self.mtp = nn.Linear(dh + 8, 8)
+         self.mtpfrac = nn.Linear(dh, 3)
+         self.aux_head = nn.Linear(d, 3)
++        self.cost_in = ZeroLinear(1, dh)
+         hd = d // arch.n_head
+         inv = 1.0 / (arch.rope_base ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd))
+         freqs = torch.outer(torch.arange(arch.context_len, dtype=torch.float32), inv)
+@@ -136,7 +152,8 @@ class TradingPolicy(nn.Module):
+         """
+         n = h.shape[0]
+         dev = h.device
+-        z = self.trunk(torch.cat([h, pos, lv], dim=-1))
++        x = torch.cat([h, pos[:, :-1], lv], dim=-1)
++        z = self.trunk[1:](self.trunk[0](x) + self.cost_in(pos[:, -1:]))
+         value = self.value_head(z).squeeze(-1)
+         out = torch.full((n, len(ACTION_FIELDS)), -1, dtype=torch.long, device=dev)
+         logp = torch.zeros(n, device=dev)
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/registry.py b/trading_gpt_v0/src/trading_gpt_v0/registry.py
+index ae0a89f..132cd2f 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/registry.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/registry.py
+@@ -9,7 +9,7 @@ from pathlib import Path
+ import torch
+ 
+ from .config import ArchSpec, TradingSpec
+-from .constants import MODELS_DIR, TGPTError
++from .constants import MODELS_DIR, N_POS, TGPTError
+ from .policy import TradingPolicy
+ 
+ 
+@@ -31,8 +31,17 @@ def load_checkpoint(path: Path) -> dict:
+     return torch.load(path, map_location="cpu", weights_only=False)
+ 
+ 
++def check_n_pos(ckpt: dict, what: str) -> None:
++    """Checkpoints written before the cost input have 20 position inputs; they cannot be loaded."""
++    n = ckpt.get("n_pos", 20)
++    if n != N_POS:
++        raise TGPTError(f"{what} was trained by an older version of trading_gpt_v0 ({n} position inputs, now "
++                        f"{N_POS} with the cost input): train it again with --overwrite")
++
++
+ def load_policy(name: str, device: str = "cpu"):
+     ckpt = load_checkpoint(model_dir(name) / "best.pt")
++    check_n_pos(ckpt, f"model {name}")
+     arch = ArchSpec(**ckpt["arch"])
+     trading = TradingSpec(**ckpt["trading"])
+     model = TradingPolicy(arch, len(trading.size_menu))
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/signal.py b/trading_gpt_v0/src/trading_gpt_v0/signal.py
+index d04d84e..01ff588 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/signal.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/signal.py
+@@ -16,7 +16,7 @@ from .config import TradingSpec, dataset_spec_from_dict
+ from .constants import (A, ASSET_CLASSES, ENTRY_ITEMS, MGMT_TYPES, MSL_ITEMS, MTP_ITEMS, SIGNALS_DIR, RUNS_DIR,
+                         SL_FRACS, SL_ITEMS, TGPTError, TP_FRACS, TP_ITEMS)
+ from .dataset import DAY_DTYPE, day_table, series_arrays
+-from .env import DayEnv, Position, make_day
++from .env import DayEnv, Position, lot_commission_terms, make_day
+ from .metrics import daily_metrics, trade_metrics
+ from .plots import plot_equity
+ from .policy import masks_to_torch, stack_masks
+@@ -42,6 +42,15 @@ def _symbol_info(ckpt, symbol, spec):
+     return spec.default_asset_class, spec.default_pip_size, spec.default_lot_size
+ 
+ 
++def _check_commission(costs: dict, symbol: str, ac: str, lot: float) -> None:
++    """The model's training costs must convert for this file's instrument (DESIGN_lot_commission §3)."""
++    try:
++        lot_commission_terms(costs, symbol, ac, lot, warn=True)
++    except TGPTError as e:
++        raise TGPTError(f"{e}. The model was trained with these costs, so train it again with that setting, or run "
++                        "it on the instruments it was trained on") from None
++
++
+ def _fmt_price(x, pip):
+     digits = max(0, int(round(-np.log10(pip))) + 1)
+     return f"{x:.{digits}f}"
+@@ -67,6 +76,7 @@ def _position_from_json(env: DayEnv, pj: dict) -> None:
+     p.bars = int(max(0, (env.d.ts[env.i] - fill_time.timestamp()) // 300))
+     p.fill_bar = p.decision_bar = env.i
+     p.items, p.pieces, p.exits = {}, {}, []
++    p.fees = 0.0
+     env.pos = p
+     env._recompute_hard()
+     env.event = bool(pj.get("event", False))
+@@ -142,7 +152,8 @@ def run_signal(model_name: str, csv: str, position: str | None = None, drop_last
+         print("day is over: no new signal (positions are flat at the end of the trading day)")
+         return {}
+     costs = ckpt["costs"][0]
+-    d = make_day(arrays, start, end, trading, costs, pip, symbol, int(last["label"]))
++    _check_commission(costs, symbol, ac, lot)
++    d = make_day(arrays, start, end, trading, costs, pip, symbol, int(last["label"]), asset_class=ac, lot_size=lot)
+     env = DayEnv(d, trading, ckpt["management"], ckpt["shape"])
+     env.i = end - start - 1
+     if position:
+@@ -214,6 +225,7 @@ def run_replay(model_name: str, csv: str, start=None, end=None, fmt=None, tz=Non
+     symbol = Path(csv).stem
+     ac, pip, lot = _symbol_info(ckpt, symbol, spec)
+     ds = MemDataset(symbol, spec, bars, series_arrays(bars, spec), symbol, ac, pip, lot)
++    _check_commission(ckpt["costs"][0], symbol, ac, lot)
+     rows = [i for i, d in enumerate(ds.days) if d["usable"]
+             and (start is None or label_to_date(d["label"]) >= start)
+             and (end is None or label_to_date(d["label"]) <= end)]
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/train.py b/trading_gpt_v0/src/trading_gpt_v0/train.py
+index 1a6312f..3a0e571 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/train.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/train.py
+@@ -32,12 +32,12 @@ from .config import (
+     resolve_trading,
+     resolve_train,
+ )
+-from .constants import FEATURE_VERSION, TGPTError
++from .constants import FEATURE_VERSION, N_POS, TGPTError
+ from .dataset import DaySampler, load_dataset, val_subset
+ from .features import FEATURE_NAMES
+ from .policy import TradingPolicy
+ from .ppo import bc_step, collect_demos, pretrain_step, ppo_update, rollout
+-from .registry import load_checkpoint, model_dir, read_card, save_checkpoint, write_card
++from .registry import check_n_pos, load_checkpoint, model_dir, read_card, save_checkpoint, write_card
+ from .timeutil import label_to_date
+ 
+ log = logging.getLogger(__name__)
+@@ -133,6 +133,7 @@ class Context:
+     def payload(self, model, it, best) -> dict:
+         return {"model_state": model.state_dict(), "arch": asdict(self.arch), "model_spec": asdict(self.spec),
+                 "trading": asdict(self.trading), "costs": self.costs, "feature_version": FEATURE_VERSION,
++                "n_pos": N_POS,
+                 "feature_names": FEATURE_NAMES, "management": self.style, "shape": self.shape,
+                 "datasets": [{"name": ds.name, "weight": w, "spec": ds.meta["spec"],
+                               "symbols": {s["symbol"]: [s["asset_class"], s["pip_size"], s["lot_size"]]
+@@ -187,6 +188,7 @@ def _init_model(ctx: Context) -> TradingPolicy:
+     model = TradingPolicy(ctx.arch, len(ctx.trading.size_menu)).to(ctx.dev)
+     if ctx.spec.init_from:
+         parent = load_checkpoint(model_dir(ctx.spec.init_from) / "best.pt")
++        check_n_pos(parent, f"init_from {ctx.spec.init_from}")
+         if (parent["arch"] != asdict(ctx.arch) or parent["feature_version"] != FEATURE_VERSION
+                 or parent["trading"]["size_menu"] != ctx.trading.size_menu):
+             raise TGPTError(f"init_from {ctx.spec.init_from}: architecture, features or size_menu differ")
+@@ -208,6 +210,7 @@ def _run(ctx: Context, name: str, out, resume: bool, splits, validate: bool, fix
+     opt_state = None
+     if resume and (out / "last.pt").exists():
+         st = load_checkpoint(out / "last.pt")
++        check_n_pos(st, f"the run in {out}")
+         model.load_state_dict(st["model_state"])
+         stage, step, best, bad, best_iter = st["stage"], st["stage_step"], st["best"], st["bad"], st["best_iter"]
+         opt_state = st.get("optimizer_state")
+@@ -351,6 +354,7 @@ def _train_final(parent: str, resume: bool, overwrite: bool, device) -> str:
+     if card.get("final"):
+         raise TGPTError(f"{parent} is already a final model")
+     pck = load_checkpoint(model_dir(parent) / "best.pt")
++    check_n_pos(pck, f"model {parent}")
+     spec = model_spec_from_dict(pck["model_spec"])
+     tspec = resolve_train(spec)
+     name = f"{parent}-final"
+diff --git a/trading_gpt_v0/tests/test_tg_costs.py b/trading_gpt_v0/tests/test_tg_costs.py
+new file mode 100644
+index 0000000..7a1a1ed
+--- /dev/null
++++ b/trading_gpt_v0/tests/test_tg_costs.py
+@@ -0,0 +1,57 @@
++"""Addition 1: commission-per-lot settings, the currency rule and older checkpoints."""
++
++from dataclasses import asdict
++
++import pytest
++
++from trading_gpt_v0.config import (COSTS_DEFAULT, PRESETS, TRADING_DEFAULTS, ArchSpec, dataset_spec_from_dict,
++                                   model_spec_from_dict)
++from trading_gpt_v0.constants import TGPTError
++from trading_gpt_v0.env import fx_pair, lot_commission_terms
++from trading_gpt_v0.registry import load_policy, model_dir, save_checkpoint
++
++CSV = {"name": "h", "source": "csv", "csv_dir": "x", "split": {"train_end": "2024-01-15", "val_end": "2024-01-19"}}
++
++
++def test_cost_settings_defaults_and_validation():
++    c = dataset_spec_from_dict({**CSV, "costs": {"commission_per_lot": 2.5}}).costs
++    assert c["commission_per_lot"] == 2.5 and c["commission_currency"] == "USD" and c["commission_fx"] == {}
++    assert c["commission_rate"] == 0.0
++    for bad in ({"commission_per_lot": -1}, {"commission_per_lot": "2.5"}, {"commission_per_lot": True},
++                {"commission_currency": "usd"}, {"commission_fx": {"JPY": 0}}, {"commission_fx": {"yen": 150}},
++                {"commission_fx": [150]}, {"commision_per_lot": 2.5}):
++        with pytest.raises(TGPTError):
++            dataset_spec_from_dict({**CSV, "costs": bad})
++    m = model_spec_from_dict({"name": "m", "datasets": [{"name": "d", "weight": 1}], "architecture": "tiny",
++                              "costs": {"commission_per_lot": 3, "commission_fx": {"JPY": 150}}})
++    assert m.costs["commission_per_lot"] == 3.0 and m.costs["commission_fx"] == {"JPY": 150.0}
++
++
++def test_fx_pair():
++    assert fx_pair("EURUSD") == ("EUR", "USD")
++    assert fx_pair("my_latest_eurusd_5m") == ("EUR", "USD")
++    assert fx_pair("DAT_ASCII_USDJPY_M1") == ("USD", "JPY")
++    assert fx_pair("EURUSDm") == ("EUR", "USD")
++    assert fx_pair("SYN000") is None and fx_pair("GER40") is None
++
++
++def test_lot_commission_terms():
++    c = {**COSTS_DEFAULT, "commission_per_lot": 2.5}
++    assert lot_commission_terms(c, "EURUSD", "fx", 100000) == (0.0, pytest.approx(2.5e-5))  # priced in dollars
++    assert lot_commission_terms(c, "USDJPY", "fx", 100000) == (pytest.approx(2.5e-5), 0.0)  # starts with dollars
++    with pytest.raises(TGPTError, match="commission_fx"):
++        lot_commission_terms(c, "EURJPY", "fx", 100000)  # a cross needs a rate
++    jpy = {**c, "commission_fx": {"JPY": 150.0}}
++    assert lot_commission_terms(jpy, "EURJPY", "fx", 100000) == (0.0, pytest.approx(2.5e-5 * 150))
++    assert lot_commission_terms(c, "SYN000", "fx", 100000) == (0.0, pytest.approx(2.5e-5))
++    assert lot_commission_terms(c, "BTCUSDT", "crypto", 1) == (0.0, pytest.approx(2.5))
++    eur = {**c, "commission_currency": "EUR"}
++    assert lot_commission_terms(eur, "EURUSD", "fx", 100000) == (pytest.approx(2.5e-5), 0.0)
++    assert lot_commission_terms(COSTS_DEFAULT, "EURJPY", "fx", 100000) == (0.0, 0.0)  # off: never an error
++
++
++def test_older_checkpoint_refused(workdir):
++    save_checkpoint(model_dir("old") / "best.pt", {"arch": asdict(ArchSpec(**PRESETS["tiny"])), "model_state": {},
++                                                  "trading": dict(TRADING_DEFAULTS), "costs": [dict(COSTS_DEFAULT)]})
++    with pytest.raises(TGPTError, match="older version"):
++        load_policy("old")
+diff --git a/trading_gpt_v0/tests/test_tg_env.py b/trading_gpt_v0/tests/test_tg_env.py
+index d55963a..a6cf0b2 100644
+--- a/trading_gpt_v0/tests/test_tg_env.py
++++ b/trading_gpt_v0/tests/test_tg_env.py
+@@ -4,7 +4,8 @@ import numpy as np
+ import pytest
+ 
+ from trading_gpt_v0.config import TRADING_DEFAULTS, TradingSpec
+-from trading_gpt_v0.constants import ACTION_FIELDS, ENTRY_ITEMS, MGMT_TYPES, MSL_ITEMS, MTP_ITEMS, SL_ITEMS, TP_ITEMS
++from trading_gpt_v0.constants import (ACTION_FIELDS, ENTRY_ITEMS, MGMT_TYPES, MSL_ITEMS, MTP_ITEMS, N_POS, SL_ITEMS,
++                                      TP_ITEMS)
+ from trading_gpt_v0.env import DayData, DayEnv, utility
+ 
+ ATR = 0.001
+@@ -16,7 +17,7 @@ def trading(**kw):
+     return TradingSpec(**d)
+ 
+ 
+-def day(rows, n=40, spread=0.0, slippage=0.0, commission=0.0, cand=None):
++def day(rows, n=40, spread=0.0, slippage=0.0, commission=0.0, cand=None, lot_rate=0.0, lot_unit=0.0):
+     """rows: {bar: (O, H, L, C)}; other bars are flat at the previous close."""
+     O, H, L, C = (np.full(n, 1.1) for _ in range(4))
+     last = 1.1
+@@ -29,7 +30,8 @@ def day(rows, n=40, spread=0.0, slippage=0.0, commission=0.0, cand=None):
+     cu = np.zeros(n, bool) if cand is None else cand
+     return DayData(O=O, H=H, L=L, C=C, spread=np.full(n, spread), atr=np.full(n, ATR),
+                    levels=np.full((n, 18), np.nan), feats=np.zeros((n, 145), np.float32), cand_up=cu,
+-                   cand_dn=np.zeros(n, bool), ts=np.arange(n) * 300, slippage=slippage, commission=commission)
++                   cand_dn=np.zeros(n, bool), ts=np.arange(n) * 300, slippage=slippage, commission=commission,
++                   lot_comm_rate=lot_rate, lot_comm_unit=lot_unit)
+ 
+ 
+ def act(**kw):
+@@ -173,6 +175,42 @@ def test_costs_exact_and_gross_unchanged():
+     assert t["gross_pnl_pct"] == pytest.approx(100 * q * 0.002)
+ 
+ 
++def test_lot_commission_exact_and_gross_unchanged():
++    # $2.5 per lot on a dollar-priced pair: 2.5 / 100000 per unit, on the entry fill and on the exit fill
++    rows = {1: (1.1, 1.1, 1.1, 1.1), 2: (1.1, 1.1025, 1.1, 1.1)}
++    env = DayEnv(day(rows, lot_unit=2.5e-5), trading(), "bracket", "flexible")
++    run(env, {0: long_bracket()})
++    t = env.trades[0]
++    q = 0.01 / 0.001  # 1% risk over a 1-ATR stop: 10 units per K (= 1 lot on a 10,000 account)
++    assert t["commission_pct"] == pytest.approx(100 * 2 * q * 2.5e-5)  # 0.05% of K = $5 on $10,000
++    assert t["pnl_pct"] == pytest.approx(100 * (q * 0.002 - 2 * q * 2.5e-5))
++    assert t["gross_pnl_pct"] == pytest.approx(100 * q * 0.002)
++
++
++def test_lot_commission_partial_closes_pay_their_share():
++    # price-scaled per-lot commission (a USD/JPY-style pair): each fill pays units * rate * price
++    rows = {1: (1.1, 1.1, 1.1, 1.1), 2: (1.1, 1.1012, 1.1, 1.1008), 4: (1.1008, 1.1008, 1.0995, 1.1)}
++    env = DayEnv(day(rows, lot_rate=2.5e-5), trading(), "bracket", "flexible")
++    run(env, {0: long_bracket(tp="r1", tpfrac=1)})  # target 1.101 closes 50%; the rest closes at the day's end
++    t = env.trades[0]
++    assert [e["reason"] for e in t["exits"]] == ["tp", "day_end"]
++    q = 10.0
++    fees = q * 2.5e-5 * (1.1 + 0.5 * 1.101 + 0.5 * 1.1)
++    assert t["commission_pct"] == pytest.approx(100 * fees)
++    assert t["pnl_pct"] == pytest.approx(100 * (q * 0.5 * 0.001 - fees))
++
++
++def test_cost_input():
++    env = DayEnv(day({}, spread=0.0002, slippage=0.0001, commission=1e-5, lot_unit=2.5e-5), trading(), "bracket",
++                 "flexible")
++    f = env.pos_features()
++    assert len(f) == N_POS
++    # (spread + 2 slippage + 2 commission per unit) / ATR = (0.0002 + 0.0002 + 2 * (1.1e-5 + 2.5e-5)) / 0.001
++    assert f[20] == pytest.approx(0.472)
++    assert DayEnv(day({}), trading(), "bracket", "flexible").pos_features()[20] == 0.0
++    assert DayEnv(day({}, spread=0.01), trading(), "bracket", "flexible").pos_features()[20] == 5.0
++
++
+ def test_rewards_telescope():
+     rows = {1: (1.1, 1.1, 1.1, 1.1), 2: (1.1, 1.1, 1.0995, 1.0996), 5: (1.0996, 1.1012, 1.0996, 1.101)}
+     env = DayEnv(day(rows), trading(), "bracket", "flexible")
+diff --git a/trading_gpt_v0/tests/test_tg_policy.py b/trading_gpt_v0/tests/test_tg_policy.py
+index 63a6b5f..5e22e84 100644
+--- a/trading_gpt_v0/tests/test_tg_policy.py
++++ b/trading_gpt_v0/tests/test_tg_policy.py
+@@ -2,7 +2,7 @@ import numpy as np
+ import torch
+ 
+ from trading_gpt_v0.config import PRESETS, ArchSpec
+-from trading_gpt_v0.constants import A
++from trading_gpt_v0.constants import A, N_POS
+ from trading_gpt_v0.policy import MASK_KEYS, TradingPolicy, masks_to_torch
+ 
+ SHAPES = dict(type=(3,), entry=(2, 8), size=(2, 4), mode=(2, 2), sl=(2, 8, 9), slfrac=(2, 2), tp=(2, 8, 9),
+@@ -31,7 +31,7 @@ def test_sampled_actions_respect_masks():
+     m = random_masks(n, rng)
+     kinds = torch.from_numpy(rng.integers(0, 2, n))
+     h = torch.randn(n, 64)
+-    pos, lv = torch.randn(n, 20), torch.randn(n, 36)
++    pos, lv = torch.randn(n, N_POS), torch.randn(n, 36)
+     for style in ("bar", "bracket", "mixed"):
+         g = torch.Generator().manual_seed(1)
+         with torch.no_grad():
+@@ -62,13 +62,30 @@ def test_greedy_deterministic():
+     pol = tiny()
+     rng = np.random.default_rng(1)
+     m = masks_to_torch(random_masks(50, rng), "cpu")
+-    args = (torch.randn(50, 64), torch.randn(50, 20), torch.randn(50, 36), m, torch.zeros(50, dtype=torch.long),
++    args = (torch.randn(50, 64), torch.randn(50, N_POS), torch.randn(50, 36), m, torch.zeros(50, dtype=torch.long),
+             "bracket")
+     a1 = pol.run_heads(*args, greedy=True)[0]
+     a2 = pol.run_heads(*args, greedy=True)[0]
+     assert torch.equal(a1, a2)
+ 
+ 
++def test_cost_input_starts_switched_off():
++    pol = tiny()
++    rng = np.random.default_rng(2)
++    m = masks_to_torch(random_masks(50, rng), "cpu")
++    h, pos, lv = torch.randn(50, 64), torch.randn(50, N_POS), torch.randn(50, 36)
++    kinds = torch.zeros(50, dtype=torch.long)
++    pos2 = pos.clone()
++    pos2[:, -1] += 3.0
++    with torch.no_grad():
++        a = pol.run_heads(h, pos, lv, m, kinds, "bracket", greedy=True)
++        b = pol.run_heads(h, pos2, lv, m, kinds, "bracket", greedy=True)
++        assert torch.equal(a[0], b[0]) and torch.equal(a[3], b[3])  # zero-initialised: no effect until it learns
++        pol.cost_in.weight.fill_(0.5)
++        c = pol.run_heads(h, pos2, lv, m, kinds, "bracket", greedy=True)
++    assert not torch.allclose(a[3], c[3])  # once its weights move, the cost input changes the decision
++
++
+ def test_encoder_causal_and_padding_invariant():
+     pol = tiny()
+     x = torch.randn(1, 40, 145)

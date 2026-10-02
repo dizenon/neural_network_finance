@@ -32,8 +32,10 @@ For the older sibling project, MarketGPT (the repo root), read `docs/HANDOFF.md`
   - 52 fast tests: `python -m pytest`, about 25 s.
   - 5 slow end-to-end tests: `python -m pytest -m slow`, **about 45 min**. All green.
 - **Only verified on synthetic data.** The sandbox blocks market-data hosts. No real-market model exists yet.
-- **The user's next goal:** *"I want to do an addition to trading gpt."* **They have not said what it is.** Ask them
-  (plain-English options are fine). Do not assume.
+- **Current work: Addition 1** (commission per lot, plus a cost input the model sees).
+  - It is designed in `docs/DESIGN_lot_commission.md`, with ready-to-apply patches in `docs/patches/`.
+  - It is **not implemented yet.** When the user says "implement", follow that document's §A exactly.
+- **The user's second addition** is not described yet. Ask about it after Addition 1. Do not assume.
 
 ## 2. The user: how to work with them
 
@@ -109,8 +111,18 @@ For the older sibling project, MarketGPT (the repo root), read `docs/HANDOFF.md`
      - live signals treated the last bar *in the file* as the end of the trading day (now uses the calendar)
      - two test-script mistakes
 6. The browser crashed mid-run; there was no damage (see §2).
-7. **Now:** the user wants an *addition* to trading_gpt_v0 (unspecified) and asked for this handoff before
-   compacting.
+7. The user said they wanted an *addition* and asked for this handoff before compacting.
+8. **Addition 1**, after the compaction. Their words:
+   > "I want two things. Lets do them one by one. Firstly, I would like to add lump-sum commission as well in
+   > addition to percentage commission which is implemented, if I am not mistaken. For example, i want the system
+   > to be able to simulate a commission cost of 2.5$ per lot."
+   - One question was asked: should the model also *see* the costs? They chose **"Let it see costs
+     (Recommended)"**, accepting that older models must be retrained.
+   - Mid-design they added: *"make sure that the design does not just tell what to do but also how to implement it
+     exactly leaving no room for ambiguity, since i will have a lower effort model implement the design"*. Hence
+     the exact code and the per-milestone patches.
+   - The design was prototyped in a scratch copy (all fast tests passed) and committed. Implementation waits for
+     "implement".
 
 ## 4. The user's strategy: Rule-Set A (verbatim)
 
@@ -456,8 +468,12 @@ arrays = series_arrays(bars, spec)       # features [N,145], levels [N,18], atr,
   gapped partial stop, the calendar-based end of day, piece presence over all bars, the bracket signal needing
   `event: true`, and HistData `raw_interval` 1m.
 
-## 11. Starting the next piece of work (the user's "addition")
+## 11. Starting the next piece of work (the user's additions)
 
+0. **Addition 1 is designed but not implemented.** When the user says "implement", follow
+   `docs/DESIGN_lot_commission.md` §A step by step: apply each patch, run the tests, commit and push.
+   - Its last milestone updates this file.
+   - Then ask about the user's second addition, using the steps below.
 1. **Ask what the addition is**, and what decision or outcome it should support. Use AskUserQuestion with 2–4
    plain-English options when the choices are real. Expect a rich "Other" answer that reshapes things, and fold
    it in.

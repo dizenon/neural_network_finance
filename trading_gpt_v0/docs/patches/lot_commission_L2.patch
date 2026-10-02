@@ -1,0 +1,303 @@
+diff --git a/trading_gpt_v0/configs/models/syn_firm_bar.yaml b/trading_gpt_v0/configs/models/syn_firm_bar.yaml
+index da153c5..3025aec 100644
+--- a/trading_gpt_v0/configs/models/syn_firm_bar.yaml
++++ b/trading_gpt_v0/configs/models/syn_firm_bar.yaml
+@@ -3,4 +3,5 @@ datasets: [{name: synthetic_fx, weight: 1.0}]
+ architecture: tiny
+ shape: firm
+ management: bar
++costs: {spread_pips: 0.5, commission_per_lot: 2.5}
+ training: {iters: 5, pretrain_steps: 5, bc_steps: 5, bc_days: 10, val_days: 20}
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/config.py b/trading_gpt_v0/src/trading_gpt_v0/config.py
+index f904f09..bca6b31 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/config.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/config.py
+@@ -439,5 +439,14 @@ def resolve_train(spec: ModelSpec) -> TrainSpec:
+     return TrainSpec(**d)
+ 
+ 
+-def resolve_costs(spec: ModelSpec, ds_spec: DatasetSpec) -> dict:
+-    return dict(spec.costs) if spec.costs is not None else dict(ds_spec.costs)
++def dataset_costs(name: str, built_costs: dict) -> dict:
++    """A dataset's costs as its YAML says now: costs are a simulation setting, so no rebuild is needed.
++    Falls back to the costs stored at build time when the YAML is gone (DESIGN_lot_commission §6)."""
++    if (Path(CONFIG_DIR) / "datasets" / f"{name}.yaml").exists():
++        return load_dataset_spec(name).costs
++    return copy.deepcopy(built_costs)
++
++
++def resolve_costs(spec: ModelSpec, ds_costs: dict) -> dict:
++    """The model's own costs override every dataset's; otherwise the dataset's (from dataset_costs)."""
++    return copy.deepcopy(spec.costs if spec.costs is not None else ds_costs)
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/evaluate.py b/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
+index 770e727..dab18ba 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
+@@ -16,8 +16,9 @@ from .baselines import RandomTrader, Textbook
+ from .config import TradingSpec, model_spec_from_dict
+ from .constants import TGPTError, WINDOW_NAMES
+ from .dataset import load_dataset
++from .env import check_lot_commission
+ from .features import FI
+-from .metrics import block_bootstrap_ci, break_even_pips, daily_metrics, paired_diff_ci, trade_metrics
++from .metrics import block_bootstrap_ci, break_even_pips, cost_pips, daily_metrics, paired_diff_ci, trade_metrics
+ from .plots import plot_equity, plot_monthly, plot_pieces, plot_r_hist, plot_realization, plot_trade
+ from .registry import load_policy, model_dir, read_card, write_card
+ from .train import resolve_device
+@@ -90,6 +91,7 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
+     style, shape = ckpt["management"], ckpt["shape"]
+     datasets = [load_dataset(r.name) for r in spec.datasets]
+     costs = ckpt["costs"]
++    check_lot_commission(datasets, costs)
+     out = model_dir(name) / "eval" / split
+     out.mkdir(parents=True, exist_ok=True)
+     metrics, card_eval, report = {}, {}, [f"# trading_gpt_v0 report — {name} — {split} years\n",
+@@ -114,7 +116,7 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
+             card_eval[ds.name][group].update(textbook_total_pnl_pct=m["textbook"]["total_pnl_pct"],
+                                              random_percentile=m["random_percentile"],
+                                              break_even_pips=m["break_even_pips_median"])
+-            report += _report_block(ds.name, group, res, trading)
++            report += _report_block(ds.name, group, res, trading, _costs_on(costs[di]))
+             all_daily.append(res["daily"].assign(group=group))
+             all_trades += [dict(t, group=group) for t in res["trades"]]
+             if group == "seen" and di == 0:
+@@ -150,6 +152,33 @@ def _costs_text(costs) -> str:
+     return ", ".join(parts)
+ 
+ 
++def _break_even_lines(be: float) -> list[str]:
++    if not np.isfinite(be):
++        return []
++    if be > 0:
++        return [f"The average trade earned {be:.2f} pips before costs, so a round-trip cost above {be:.2f} pips "
++                f"would erase the profit.\n"]
++    return [f"Even before costs the average trade lost {-be:.2f} pips, so there was no profit for costs to erase.\n"]
++
++
++def _median(d: dict) -> float:
++    return float(np.median(list(d.values()))) if d else float("nan")
++
++
++def _cost_lines(m: dict) -> list[str]:
++    """Result before costs, what the costs took and the cost per round trip (only when the model traded)."""
++    mm = m["model"]
++    if not mm["n_trades"]:
++        return []
++    gross, net, comm = m["gross_total_pnl_pct"], mm["total_pnl_pct"], m["commission_total_pct"]
++    line = (f"Before costs the model made {gross:+.1f}%; costs took {gross - net:.1f}% of capital, of which "
++            f"commission {comm:.1f}%.")
++    if np.isfinite(m["cost_pips_median"]):
++        line += (f" A round trip cost {m['cost_pips_median']:.2f} pips on average (commission "
++                 f"{m['commission_pips_median']:.2f} pips).")
++    return [line + "\n"]
++
++
+ def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, ds) -> dict:
+     run = lambda pol: run_days(pol, datasets, picks, trading, style, shape, costs)  # noqa: E731
+     mres = run(NeuralPolicy(model, style, dev))
+@@ -171,12 +200,17 @@ def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, d
+     dlo, dhi = paired_diff_ci(daily, tdaily)
+     pip_of = {s["symbol"]: s["pip_size"] for s in ds.series}
+     be = break_even_pips(trades, pip_of)
++    cp, mp = cost_pips(trades, pip_of)
+     mm = dict(daily_metrics(daily), **trade_metrics(trades, len(daily)), ci_lo=lo, ci_hi=hi)
+     tm = dict(daily_metrics(tdaily), **trade_metrics(ttrades, len(tdaily)))
+     metrics = dict(model=mm, textbook=tm, random_median_total_pnl_pct=float(np.median(rnd_totals)),
+                    random_totals=rnd_totals, random_percentile=float(np.mean(np.array(rnd_totals) < total)),
+                    diff_vs_textbook_ci=[dlo, dhi], break_even_pips=be,
+                    break_even_pips_median=float(np.median(list(be.values()))) if be else float("nan"),
++                   gross_total_pnl_pct=float(daily["gross_pnl_pct"].sum()),
++                   commission_total_pct=float(sum(t["commission_pct"] for t in trades)),
++                   cost_pips=cp, commission_pips=mp, cost_pips_median=_median(cp),
++                   commission_pips_median=_median(mp),
+                    entry_rate=p, realization=_realization(trades),
+                    pieces_trades={k: float(np.mean([_piece_flags_trade(t)[k] for t in trades])) if trades else 0.0
+                                   for k in PIECES},
+@@ -184,7 +218,7 @@ def _evaluate_group(model, dev, datasets, picks, trading, style, shape, costs, d
+     return dict(metrics=metrics, daily=daily, trades=trades, tdaily=tdaily, rdaily=median_daily)
+ 
+ 
+-def _report_block(ds_name, group, res, trading) -> list[str]:
++def _report_block(ds_name, group, res, trading, costs_on: bool) -> list[str]:
+     m = res["metrics"]
+     mm, tm = m["model"], m["textbook"]
+     d = res["daily"]
+@@ -206,10 +240,9 @@ def _report_block(ds_name, group, res, trading) -> list[str]:
+     lines.append(f"Against {N_RANDOM} random traders who took the same number of trades, the model beat "
+                  f"{100 * m['random_percentile']:.0f}% of them.\n")
+     lines.append(f"Its worst drop from a peak was {mm['max_dd_pct']:.1f}% of capital.\n")
+-    be = m["break_even_pips_median"]
+-    if np.isfinite(be):
+-        lines.append(f"The average trade earned {be:.2f} pips before costs, so a round-trip cost above {be:.2f} pips "
+-                     f"would erase the profit.\n")
++    lines += _break_even_lines(m["break_even_pips_median"])
++    if costs_on:
++        lines += _cost_lines(m)
+     r = m["realization"]
+     lines.append(f"Most used entry: {_top(r['entry'])}. Most used stop: {_top(r['stop'])}. Most used target: "
+                  f"{_top(r['target'])}. Most traded window: {_top(r['window'])}. Most swept pool: "
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/metrics.py b/trading_gpt_v0/src/trading_gpt_v0/metrics.py
+index 11ee512..5a3cb91 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/metrics.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/metrics.py
+@@ -48,6 +48,23 @@ def break_even_pips(trades: list, pip_of: dict) -> dict:
+     return out
+ 
+ 
++def cost_pips(trades: list, pip_of: dict) -> tuple[dict, dict]:
++    """Per series: the round-trip cost actually paid per unit, in pips: (all costs, commission alone).
++
++    Same convention as break_even_pips: the sum over the trades divided by sum(q)."""
++    allc, comm = {}, {}
++    df = pd.DataFrame(trades)
++    if df.empty:
++        return allc, comm
++    for sym, g in df.groupby("symbol"):
++        q = g["q"].sum()
++        if q > 0:
++            pip = pip_of.get(sym, 0.0001)
++            allc[sym] = float(((g["gross_pnl_pct"] - g["pnl_pct"]).sum() / 100) / q / pip)
++            comm[sym] = float((g["commission_pct"].sum() / 100) / q / pip)
++    return allc, comm
++
++
+ def block_bootstrap_ci(daily: pd.DataFrame, col: str = "pnl_pct", block: int = 5, n: int = 2000, seed: int = 0):
+     """95% range of the pooled mean daily value; blocks of consecutive days within each series."""
+     groups = [g[col].to_numpy() for _, g in daily.sort_values("label").groupby(["dataset", "series"])]
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/train.py b/trading_gpt_v0/src/trading_gpt_v0/train.py
+index 3a0e571..f5d0eee 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/train.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/train.py
+@@ -6,6 +6,7 @@ marketgpt/train.py.
+ 
+ from __future__ import annotations
+ 
++import copy
+ import csv
+ import datetime as dt
+ import logging
+@@ -25,6 +26,7 @@ from .config import (
+     ArchSpec,
+     ModelSpec,
+     TradingSpec,
++    dataset_costs,
+     load_model_spec,
+     model_spec_from_dict,
+     resolve_arch,
+@@ -34,6 +36,7 @@ from .config import (
+ )
+ from .constants import FEATURE_VERSION, N_POS, TGPTError
+ from .dataset import DaySampler, load_dataset, val_subset
++from .env import check_lot_commission
+ from .features import FEATURE_NAMES
+ from .policy import TradingPolicy
+ from .ppo import bc_step, collect_demos, pretrain_step, ppo_update, rollout
+@@ -117,13 +120,17 @@ def load_datasets(spec: ModelSpec):
+ class Context:
+     """Everything a training run needs, resolved once."""
+ 
+-    def __init__(self, spec: ModelSpec, tspec, device):
++    def __init__(self, spec: ModelSpec, tspec, device, costs: list | None = None):
+         self.spec, self.tspec = spec, tspec
+         self.datasets = load_datasets(spec)
+         self.weights = [r.weight for r in spec.datasets]
+         self.arch = resolve_arch(spec, self.datasets[0].spec.interval)
+         self.trading = resolve_trading(spec)
+-        self.costs = [resolve_costs(spec, ds.spec) for ds in self.datasets]
++        if costs is not None:  # a final model reuses its parent's costs
++            self.costs = copy.deepcopy(costs)
++        else:
++            self.costs = [resolve_costs(spec, dataset_costs(ds.name, ds.spec.costs)) for ds in self.datasets]
++        check_lot_commission(self.datasets, self.costs)
+         self.dev = resolve_device(device or tspec.device)
+         self.style, self.shape = spec.management, spec.shape
+ 
+@@ -359,7 +366,7 @@ def _train_final(parent: str, resume: bool, overwrite: bool, device) -> str:
+     tspec = resolve_train(spec)
+     name = f"{parent}-final"
+     spec = replace(spec, name=name, init_from=None)
+-    ctx = Context(spec, tspec, device)
++    ctx = Context(spec, tspec, device, costs=pck["costs"])
+     out = _prepare_dir(name, resume, overwrite)
+     _run(ctx, name, out, resume, splits=(0, 1), validate=False,
+          fixed_iters=max(1, int(card["training"]["best_iter"])), parent=parent)
+diff --git a/trading_gpt_v0/tests/test_tg_cost_report.py b/trading_gpt_v0/tests/test_tg_cost_report.py
+new file mode 100644
+index 0000000..ed1b227
+--- /dev/null
++++ b/trading_gpt_v0/tests/test_tg_cost_report.py
+@@ -0,0 +1,40 @@
++"""Addition 1: dataset costs without a rebuild, and the cost lines of the report."""
++
++import pytest
++
++from conftest import SYN_SMALL, write_yaml
++from trading_gpt_v0.cli import main
++from trading_gpt_v0.config import COSTS_DEFAULT, dataset_costs
++from trading_gpt_v0.dataset import load_dataset
++from trading_gpt_v0.evaluate import _break_even_lines, _cost_lines, _costs_text
++from trading_gpt_v0.metrics import cost_pips
++
++
++def test_dataset_yaml_costs_apply_without_rebuild(workdir):
++    main(["data", "import", "--dataset", "syn_small"])
++    main(["data", "build", "--dataset", "syn_small"])
++    built = load_dataset("syn_small").spec.costs
++    write_yaml(workdir / "configs/datasets/syn_small.yaml", {**SYN_SMALL, "costs": {"commission_per_lot": 2.5}})
++    assert dataset_costs("syn_small", built)["commission_per_lot"] == 2.5
++    (workdir / "configs/datasets/syn_small.yaml").unlink()
++    assert dataset_costs("syn_small", built)["commission_per_lot"] == 0.0
++
++
++def test_cost_pips_and_report_lines():
++    trades = [dict(symbol="X", q=10.0, gross_pnl_pct=0.3, pnl_pct=0.25, commission_pct=0.02),
++              dict(symbol="X", q=10.0, gross_pnl_pct=-0.1, pnl_pct=-0.15, commission_pct=0.02)]
++    allc, comm = cost_pips(trades, {"X": 0.0001})
++    assert allc["X"] == pytest.approx(0.5) and comm["X"] == pytest.approx(0.2)
++    assert _costs_text([dict(COSTS_DEFAULT)]).startswith("none (switched off")
++    assert _costs_text({**COSTS_DEFAULT, "commission_per_lot": 2.5}) == \
++        "spread 0 pips, slippage 0 pips, commission 2.5 USD per lot per side"
++    m = {"model": {"n_trades": 3, "total_pnl_pct": 4.0}, "gross_total_pnl_pct": 6.5, "commission_total_pct": 1.0,
++         "cost_pips_median": 1.25, "commission_pips_median": 0.5}
++    assert _cost_lines(m) == ["Before costs the model made +6.5%; costs took 2.5% of capital, of which commission "
++                              "1.0%. A round trip cost 1.25 pips on average (commission 0.50 pips).\n"]
++    assert _cost_lines({**m, "model": {"n_trades": 0, "total_pnl_pct": 0.0}}) == []
++    assert _break_even_lines(2.0) == ["The average trade earned 2.00 pips before costs, so a round-trip cost above "
++                                      "2.00 pips would erase the profit.\n"]
++    assert _break_even_lines(-8.49) == ["Even before costs the average trade lost 8.49 pips, so there was no profit "
++                                        "for costs to erase.\n"]
++    assert _break_even_lines(float("nan")) == []
+diff --git a/trading_gpt_v0/tests/test_tg_end_to_end.py b/trading_gpt_v0/tests/test_tg_end_to_end.py
+index 716c666..e2bb94a 100644
+--- a/trading_gpt_v0/tests/test_tg_end_to_end.py
++++ b/trading_gpt_v0/tests/test_tg_end_to_end.py
+@@ -54,6 +54,8 @@ def test_smoke_all_styles(built, model):
+     out = built / f"models/{model}/eval/test"
+     for f in ("report.md", "metrics.json", "trades.csv", "daily.csv", "equity.png"):
+         assert (out / f).exists(), f
++    if model == "syn_firm_bar":  # this smoke model trades with costs switched on
++        assert "commission 2.5 USD per lot per side" in (out / "report.md").read_text()
+     raw = pd.read_csv(built / "data/raw/synthetic_fx/SYN000.csv")
+     recent = built / "SYN000.csv"
+     raw.iloc[-288 * 8 - 100:-100].to_csv(recent, index=False)  # ends mid-day, so a signal is due
+diff --git a/trading_gpt_v0/tests/test_tg_ppo.py b/trading_gpt_v0/tests/test_tg_ppo.py
+index 9f5d92b..96a33b2 100644
+--- a/trading_gpt_v0/tests/test_tg_ppo.py
++++ b/trading_gpt_v0/tests/test_tg_ppo.py
+@@ -10,7 +10,7 @@ from trading_gpt_v0.dataset import DaySampler, load_dataset
+ from trading_gpt_v0.ppo import gae
+ 
+ SMOKE = {"name": "smoke", "datasets": [{"name": "syn_small", "weight": 1.0}], "architecture": "tiny",
+-         "shape": "flexible", "management": "bracket",
++         "shape": "flexible", "management": "bracket", "costs": {"spread_pips": 0.5, "commission_per_lot": 2.5},
+          "training": {"iters": 2, "pretrain_steps": 5, "bc_steps": 5, "bc_days": 4, "val_days": 2,
+                       "days_per_iter": 4, "eval_every": 1}}
+ 
+@@ -31,6 +31,7 @@ def test_training_smoke(workdir):
+         assert (out / f).exists(), f
+     card = json.loads((out / "model_card.json").read_text())
+     assert card["management"] == "bracket" and card["training"]["iters_run"] == 2
++    assert card["costs"][0]["commission_per_lot"] == 2.5
+     with pytest.raises(SystemExit):
+         main(["train", "--model", "smoke"])  # refuses to overwrite
+ 
