@@ -24,12 +24,13 @@ For the older sibling project, MarketGPT (the repo root), read `docs/HANDOFF.md`
 - **Addition 1 is implemented:** a commission per lot, plus a cost input the model sees.
   - Commits `c9c0b95` (L1), `32a117d` (L2) and `f8049a5` (L3).
   - The design is `docs/DESIGN_lot_commission.md`; the applied patches are kept in `docs/patches/`.
-- **The next request is the user's second addition.** They said *"I want two things. Lets do them one by one"*.
-  The second has **not been described yet**. Ask about it (§11); do not assume.
+- **Addition 2 is designed, not implemented:** a learning toggle that can punish doing nothing
+  (`docs/DESIGN_do_nothing.md`, patches in `docs/patches/`). Implement it only when the user says "implement", by
+  following its §A literally.
 - **Repo and branch:**
   - Repo `dizenon/neural_network_finance`; branch `claude/clever-franklin-vm7a6c` (also the default branch).
-  - The last code commit is `f8049a5`; only this handoff commit follows it. Everything is pushed, with a clean
-    working tree.
+  - The last code commit is `f8049a5`; only docs commits follow it (this handoff, the CLAUDE.md design rule and the
+    Addition 2 design). Everything is pushed, with a clean working tree.
   - No pull request has been opened, and none was asked for.
 - **Code location:**
   - Everything is in `trading_gpt_v0/`: a separate Python package `trading_gpt_v0`, CLI `tgpt`, about 6,250 lines

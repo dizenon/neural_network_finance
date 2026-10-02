@@ -1,0 +1,458 @@
+diff --git a/trading_gpt_v0/configs/models/syn_flex_bracket.yaml b/trading_gpt_v0/configs/models/syn_flex_bracket.yaml
+index 8578637..4d9c88f 100644
+--- a/trading_gpt_v0/configs/models/syn_flex_bracket.yaml
++++ b/trading_gpt_v0/configs/models/syn_flex_bracket.yaml
+@@ -3,4 +3,4 @@ datasets: [{name: synthetic_fx, weight: 1.0}]
+ architecture: tiny
+ shape: flexible
+ management: bracket
+-training: {iters: 5, pretrain_steps: 5, bc_steps: 5, bc_days: 10, val_days: 20}
++training: {iters: 5, pretrain_steps: 5, bc_steps: 5, bc_days: 10, val_days: 20, do_nothing: punished}
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/cli.py b/trading_gpt_v0/src/trading_gpt_v0/cli.py
+index 911a624..c04511a 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/cli.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/cli.py
+@@ -71,6 +71,8 @@ def cmd_new_model(a):
+         refs.append({"name": name, "weight": float(w) if w else 1.0})
+     d = {"name": a.name, "datasets": refs, "architecture": a.preset, "shape": a.shape,
+          "management": a.management}
++    if a.do_nothing == "punished":
++        d["training"] = {"do_nothing": "punished"}
+     if a.init_from:
+         d["init_from"] = a.init_from
+     model_spec_from_dict(d, stem=a.name)
+@@ -207,6 +209,8 @@ def build_parser() -> argparse.ArgumentParser:
+     x.add_argument("--preset", required=True)
+     x.add_argument("--shape", default="firm", choices=["firm", "flexible"])
+     x.add_argument("--management", default="bracket", choices=["bar", "bracket", "mixed"])
++    x.add_argument("--do-nothing", dest="do_nothing", default="free", choices=["free", "punished"],
++                   help="punish days without a trade while the model learns (DESIGN_do_nothing)")
+     x.add_argument("--init-from", dest="init_from")
+     x.set_defaults(func=cmd_new_model)
+ 
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/config.py b/trading_gpt_v0/src/trading_gpt_v0/config.py
+index bca6b31..b628ca9 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/config.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/config.py
+@@ -21,6 +21,7 @@ from .constants import (
+     CSV_FORMATS,
+     DEFAULT_POOL_SESSIONS,
+     DEFAULT_WINDOWS,
++    DO_NOTHING,
+     INTERVAL_MINUTES,
+     MANAGEMENTS,
+     POOL_SESSION_NAMES,
+@@ -69,7 +70,7 @@ PRESETS: dict[str, dict] = {
+ TRAIN_COMMON = dict(clip=0.2, gamma=1.0, gae_lambda=0.95, value_coef=0.5, entropy_start=0.01,
+                     entropy_end=0.001, aux_coef=0.1, bc_entry_weight=20.0, target_kl=0.02, grad_clip=0.5,
+                     weight_decay=0.01, beta1=0.9, beta2=0.999, min_lr_ratio=0.1, ppo_epochs=4, seed=0,
+-                    device="auto")
++                    device="auto", do_nothing="free", do_nothing_punishment=0.05, do_nothing_fade=True)
+ TRAIN_DEFAULTS: dict[str, dict] = {
+     "tiny": dict(days_per_iter=32, iters=300, lr=1e-3, warmup_iters=10, eval_every=25, patience=6,
+                  pretrain_steps=200, bc_steps=200, bc_days=200, val_days=200, minibatches=4),
+@@ -166,6 +167,9 @@ class TrainSpec:
+     ppo_epochs: int = 4
+     seed: int = 0
+     device: str = "auto"
++    do_nothing: str = "free"  # "free" or "punished": is a day without a trade punished? (DESIGN_do_nothing §2)
++    do_nothing_punishment: float = 0.05  # % of K per idle day, used when do_nothing is "punished"
++    do_nothing_fade: bool = True  # True: the punishment shrinks to 0 by the halfway point of PPO; False: it stays
+ 
+ 
+ @dataclass
+@@ -272,6 +276,19 @@ def _check_costs(c: dict, where: str) -> dict:
+     return c
+ 
+ 
++def _check_do_nothing(d: dict, where: str) -> None:
++    """Validate the do-nothing settings of a resolved training dict in place (DESIGN_do_nothing §2)."""
++    if d["do_nothing"] not in DO_NOTHING:
++        raise TGPTError(f"{where}: do_nothing must be one of {DO_NOTHING}")
++    p = d["do_nothing_punishment"]
++    if not _number(p) or not 0 < p <= 1:
++        raise TGPTError(f"{where}: do_nothing_punishment must be a number above 0 and at most 1 (% of capital per "
++                        "idle day); to switch the punishment off, use do_nothing: free")
++    d["do_nothing_punishment"] = float(p)
++    if not isinstance(d["do_nothing_fade"], bool):
++        raise TGPTError(f"{where}: do_nothing_fade must be true or false")
++
++
+ def parse_hhmm(s: str) -> int:
+     m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(s))
+     if not m:
+@@ -390,6 +407,7 @@ def model_spec_from_dict(d: dict, stem: str | None = None) -> ModelSpec:
+         raise TGPTError(f"{where}: management must be one of {MANAGEMENTS}")
+     _check_keys(spec.overrides, {f.name for f in dataclasses.fields(ArchSpec)}, f"{where}.overrides")
+     _check_keys(spec.training, {f.name for f in dataclasses.fields(TrainSpec)}, f"{where}.training")
++    resolve_train(spec)
+     resolve_trading(spec)
+     if spec.costs is not None:
+         spec.costs = _check_costs(_merge(COSTS_DEFAULT, spec.costs, f"{where}.costs"), f"{where}.costs")
+@@ -436,6 +454,7 @@ def resolve_train(spec: ModelSpec) -> TrainSpec:
+     d = dict(TRAIN_COMMON)
+     d.update(TRAIN_DEFAULTS[spec.architecture])
+     d.update(spec.training)
++    _check_do_nothing(d, f"model {spec.name}.training")
+     return TrainSpec(**d)
+ 
+ 
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/constants.py b/trading_gpt_v0/src/trading_gpt_v0/constants.py
+index 9005b1a..5331c64 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/constants.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/constants.py
+@@ -7,6 +7,7 @@ SOURCES = ["csv", "binance", "synthetic"]
+ CSV_FORMATS = ["generic", "histdata", "metatrader", "dukascopy"]
+ SHAPES = ["firm", "flexible"]
+ MANAGEMENTS = ["bar", "bracket", "mixed"]
++DO_NOTHING = ["free", "punished"]  # learning toggle: is a day without a trade punished? (DESIGN_do_nothing §2)
+ WINDOW_NAMES = ["asia_kz", "london_kz", "ny_am_kz", "ny_sb_am", "london_close", "ny_sb_pm"]
+ DEFAULT_WINDOWS = {"asia_kz": ["20:00", "24:00"], "london_kz": ["02:00", "05:00"],
+                    "ny_am_kz": ["07:00", "10:00"], "ny_sb_am": ["10:00", "11:00"],
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/evaluate.py b/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
+index dab18ba..9569823 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/evaluate.py
+@@ -13,14 +13,14 @@ import pandas as pd
+ 
+ from .backtest import NeuralPolicy, apply_kill_switch, run_days
+ from .baselines import RandomTrader, Textbook
+-from .config import TradingSpec, model_spec_from_dict
++from .config import TradingSpec, model_spec_from_dict, resolve_train
+ from .constants import TGPTError, WINDOW_NAMES
+ from .dataset import load_dataset
+ from .env import check_lot_commission
+ from .features import FI
+ from .metrics import block_bootstrap_ci, break_even_pips, cost_pips, daily_metrics, paired_diff_ci, trade_metrics
+ from .plots import plot_equity, plot_monthly, plot_pieces, plot_r_hist, plot_realization, plot_trade
+-from .registry import load_policy, model_dir, read_card, write_card
++from .registry import do_nothing_label, load_policy, model_dir, read_card, write_card
+ from .train import resolve_device
+ 
+ log = logging.getLogger(__name__)
+@@ -96,7 +96,8 @@ def evaluate_model(name: str, split: str = "test", device: str | None = None) ->
+     out.mkdir(parents=True, exist_ok=True)
+     metrics, card_eval, report = {}, {}, [f"# trading_gpt_v0 report — {name} — {split} years\n",
+                                           f"Shape **{shape}**, trade management **{style}**, "
+-                                          f"costs: {_costs_text(costs)}.\n"]
++                                          f"costs: {_costs_text(costs)}.\n",
++                                          f"Learning: {_learning_text(resolve_train(spec))}\n"]
+     all_daily, all_trades = [], []
+     for di, ds in enumerate(datasets):
+         metrics[ds.name], card_eval[ds.name] = {}, {}
+@@ -152,6 +153,15 @@ def _costs_text(costs) -> str:
+     return ", ".join(parts)
+ 
+ 
++def _learning_text(t) -> str:
++    """How doing nothing was treated while the model learned (DESIGN_do_nothing §5)."""
++    if t.do_nothing != "punished":
++        return "doing nothing was free (no punishment for days without a trade)."
++    how = "fading to zero halfway through learning" if t.do_nothing_fade else "for the whole of learning"
++    return (f"a day with a chance to trade but no trade was punished by {t.do_nothing_punishment:g}% of capital, "
++            f"{how}. The results below are real profit; the punishment is not counted.")
++
++
+ def _break_even_lines(be: float) -> list[str]:
+     if not np.isfinite(be):
+         return []
+@@ -309,17 +319,20 @@ def compare_models(names: list[str], split: str = "test") -> str:
+     for n in names:
+         card = read_card(n)
+         ev = card.get("eval", {}).get(split)
++        dn = do_nothing_label(card)
+         if not ev:
+-            rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | not evaluated on {split} | | | | |")
++            rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | {dn} | not evaluated on {split} "
++                        f"| | | | |")
+             continue
+         first = card["datasets"][0]["name"]
+         s = (ev.get(first) or {}).get("seen") or {}
+-        rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | {s.get('total_pnl_pct', float('nan')):+.2f} | "
++        rows.append(f"| {n} | {card.get('management')} | {card.get('shape')} | {dn} | "
++                    f"{s.get('total_pnl_pct', float('nan')):+.2f} | "
+                     f"[{s.get('ci_lo', float('nan')):+.3f}, {s.get('ci_hi', float('nan')):+.3f}] | "
+                     f"{s.get('trades_per_week', float('nan')):.1f} | {s.get('max_dd_pct', float('nan')):.1f} | "
+                     f"{s.get('textbook_total_pnl_pct', float('nan')):+.2f} |")
+-    table = ("| model | management | shape | total % of K | 95% range per day | trades/week | worst drop % | "
+-             "textbook % |\n|---|---|---|---|---|---|---|---|\n" + "\n".join(rows))
++    table = ("| model | management | shape | doing nothing | total % of K | 95% range per day | trades/week | "
++             "worst drop % | textbook % |\n|---|---|---|---|---|---|---|---|---|\n" + "\n".join(rows))
+     from .constants import RUNS_DIR
+ 
+     path = Path(RUNS_DIR) / f"compare_{split}.md"
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/ppo.py b/trading_gpt_v0/src/trading_gpt_v0/ppo.py
+index dd60d08..6640c36 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/ppo.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/ppo.py
+@@ -41,6 +41,41 @@ def decision_rewards(records: list, rewards: list) -> np.ndarray:
+     return out, by_day
+ 
+ 
++def punishment_at(tspec, it: int, iters: int) -> float:
++    """The punishment for an idle day at PPO iteration `it` (0-based) of a run of `iters` iterations, in % of K
++    (DESIGN_do_nothing §3). It is 0 when doing nothing is free. With do_nothing_fade it shrinks in a straight line
++    from full strength at the first iteration to 0 at the halfway point and stays 0 after it, so the second half of
++    learning can unlearn trades taken only to avoid the punishment; without fade it stays at full strength."""
++    if tspec.do_nothing != "punished":
++        return 0.0
++    if not tspec.do_nothing_fade:
++        return float(tspec.do_nothing_punishment)
++    return float(tspec.do_nothing_punishment) * max(0.0, 1.0 - it / max(1.0, (iters - 1) / 2))
++
++
++def idle_days(records: list, daily) -> list[int]:
++    """Rollout days (indices into picks and daily) on which the model had at least one chance to trade, i.e. an
++    entry decision, but opened no trade (DESIGN_do_nothing §3)."""
++    chances = sorted({r["day"] for r in records if r["kind"] == 0})
++    n_trades = daily["n_trades"].to_numpy()
++    return [d for d in chances if n_trades[d] == 0]
++
++
++def idle_share(records: list, daily) -> float:
++    """Share of the days with a chance to trade on which the model opened no trade (0 when there was no chance)."""
++    chances = {r["day"] for r in records if r["kind"] == 0}
++    return len(idle_days(records, daily)) / len(chances) if chances else 0.0
++
++
++def punish_idle_days(R: np.ndarray, by_day: dict, records: list, daily, punishment: float) -> np.ndarray:
++    """A copy of the decision rewards R with `punishment` subtracted from the last decision of every idle day: the
++    punishment arrives when the day ends without a trade (DESIGN_do_nothing §3)."""
++    R = R.copy()
++    for d in idle_days(records, daily):
++        R[by_day[d][-1]] -= punishment
++    return R
++
++
+ def collate_records(records: list, device) -> dict:
+     return dict(
+         pos=torch.from_numpy(np.stack([r["pos"] for r in records])).to(device),
+@@ -117,12 +152,15 @@ def rollout(model, datasets, picks, trading, management, shape, costs_list, devi
+     return res
+ 
+ 
+-def ppo_update(model, opt, res, picks, datasets, style, tspec, ent_coef, device, rng) -> dict:
++def ppo_update(model, opt, res, picks, datasets, style, tspec, ent_coef, device, rng,
++               punishment: float = 0.0) -> dict:
+     records = res.records
+     stats = dict(policy_loss=0.0, value_loss=0.0, entropy=0.0, approx_kl=0.0, aux_loss=0.0)
+     if not records:
+         return stats
+     R, by_day = decision_rewards(records, res.rewards)
++    if punishment > 0:
++        R = punish_idle_days(R, by_day, records, res.daily, punishment)
+     values = np.array([r["value"] for r in records])
+     adv = np.zeros(len(records))
+     ret = np.zeros(len(records))
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/registry.py b/trading_gpt_v0/src/trading_gpt_v0/registry.py
+index 132cd2f..20efb49 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/registry.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/registry.py
+@@ -78,11 +78,20 @@ def list_models() -> list[dict]:
+     return out
+ 
+ 
++def do_nothing_label(card: dict) -> str:
++    """How doing nothing was treated in training, from a model card: "free", or e.g. "punished 0.05%, fades"
++    (DESIGN_do_nothing §5). Cards from before this setting existed do not mention it: those models learned free."""
++    tr = card.get("training", {})
++    if tr.get("do_nothing", "free") != "punished":
++        return "free"
++    return f"punished {tr['do_nothing_punishment']:g}%, {'fades' if tr['do_nothing_fade'] else 'stays'}"
++
++
+ def card_summary_row(card: dict) -> dict:
+     tr = card.get("training", {})
+     row = {
+         "name": card.get("name"), "final": card.get("final", False), "shape": card.get("shape"),
+-        "management": card.get("management"),
++        "management": card.get("management"), "do_nothing": do_nothing_label(card),
+         "datasets": ",".join(f"{d['name']}:{d['weight']:.2g}" for d in card.get("datasets", [])),
+         "preset": card.get("preset"), "params": card.get("n_params"), "best_iter": tr.get("best_iter"),
+         "val_utility": tr.get("best_val_utility"), "test_%K": None, "test_ci": None, "trades/wk": None,
+diff --git a/trading_gpt_v0/src/trading_gpt_v0/train.py b/trading_gpt_v0/src/trading_gpt_v0/train.py
+index f5d0eee..da4c4d7 100644
+--- a/trading_gpt_v0/src/trading_gpt_v0/train.py
++++ b/trading_gpt_v0/src/trading_gpt_v0/train.py
+@@ -39,14 +39,15 @@ from .dataset import DaySampler, load_dataset, val_subset
+ from .env import check_lot_commission
+ from .features import FEATURE_NAMES
+ from .policy import TradingPolicy
+-from .ppo import bc_step, collect_demos, pretrain_step, ppo_update, rollout
++from .ppo import bc_step, collect_demos, idle_share, pretrain_step, ppo_update, punishment_at, rollout
+ from .registry import check_n_pos, load_checkpoint, model_dir, read_card, save_checkpoint, write_card
+ from .timeutil import label_to_date
+ 
+ log = logging.getLogger(__name__)
+ 
+ LOG_FIELDS = ["iter", "stage", "lr", "train_utility", "val_utility", "val_pnl", "val_trades_per_day",
+-              "policy_loss", "value_loss", "entropy", "approx_kl", "aux_loss", "elapsed_s"]
++              "policy_loss", "value_loss", "entropy", "approx_kl", "aux_loss", "elapsed_s", "train_idle_share",
++              "punishment"]
+ 
+ 
+ def resolve_device(pref: str) -> str:
+@@ -285,17 +286,22 @@ def _run(ctx: Context, name: str, out, resume: bool, splits, validate: bool, fix
+         for g in opt.param_groups:
+             g["lr"] = lr
+         ent_coef = t.entropy_start + (t.entropy_end - t.entropy_start) * it / max(1, iters - 1)
++        punishment = punishment_at(t, it, iters)
+         picks = sampler.sample(t.days_per_iter)
+         gen = torch.Generator(device=ctx.dev).manual_seed(t.seed * 100003 + it)
+         res = rollout(model, ctx.datasets, picks, ctx.trading, ctx.style, ctx.shape, ctx.costs, ctx.dev, gen)
+-        stats = ppo_update(model, opt, res, picks, ctx.datasets, ctx.style, t, ent_coef, ctx.dev, rng)
++        stats = ppo_update(model, opt, res, picks, ctx.datasets, ctx.style, t, ent_coef, ctx.dev, rng,
++                           punishment=punishment)
+         it += 1
+         train_util = float(res.daily["utility"].mean())
++        idle = idle_share(res.records, res.daily)
+         if it % 10 == 0:
+-            log.info("iter %d/%d train utility %.4f trades/day %.2f entropy %.3f kl %.4f", it, iters, train_util,
+-                     float(res.daily["n_trades"].mean()), stats["entropy"], stats["approx_kl"])
++            log.info("iter %d/%d train utility %.4f trades/day %.2f idle %.0f%% punishment %.4f entropy %.3f "
++                     "kl %.4f", it, iters, train_util, float(res.daily["n_trades"].mean()), 100 * idle, punishment,
++                     stats["entropy"], stats["approx_kl"])
+         if it % t.eval_every == 0 or it == iters:
+-            row = dict(iter=it, stage="ppo", lr=lr, train_utility=train_util, elapsed_s=time.time() - t0, **stats)
++            row = dict(iter=it, stage="ppo", lr=lr, train_utility=train_util, train_idle_share=idle,
++                       punishment=punishment, elapsed_s=time.time() - t0, **stats)
+             if validate:
+                 sc = val_score(ctx, NeuralPolicy(model, ctx.style, ctx.dev), vpicks)
+                 row.update(sc)
+@@ -336,7 +342,8 @@ def _finish_card(ctx, name, out, model, iters_run, best_iter, best, wall, valida
+         "training": {"pretrain_steps": t.pretrain_steps, "bc_steps": t.bc_steps, "iters_run": iters_run,
+                      "best_iter": best_iter, "best_val_utility": best if validate else None,
+                      "textbook_val_utility": tb_util, "donothing_val_utility": 0.0 if validate else None,
+-                     "wall_time_s": wall, "device": ctx.dev},
++                     "wall_time_s": wall, "device": ctx.dev, "do_nothing": t.do_nothing,
++                     "do_nothing_punishment": t.do_nothing_punishment, "do_nothing_fade": t.do_nothing_fade},
+         "notes": [],
+         "eval": {},
+     }
+diff --git a/trading_gpt_v0/tests/test_tg_do_nothing.py b/trading_gpt_v0/tests/test_tg_do_nothing.py
+new file mode 100644
+index 0000000..f06b747
+--- /dev/null
++++ b/trading_gpt_v0/tests/test_tg_do_nothing.py
+@@ -0,0 +1,110 @@
++"""Addition 2: the learning toggle that can punish doing nothing (DESIGN_do_nothing §7)."""
++
++import json
++
++import numpy as np
++import pandas as pd
++import pytest
++import yaml
++
++from conftest import write_yaml
++from trading_gpt_v0.cli import main
++from trading_gpt_v0.config import model_spec_from_dict, resolve_train
++from trading_gpt_v0.constants import TGPTError
++from trading_gpt_v0.evaluate import _learning_text
++from trading_gpt_v0.ppo import decision_rewards, idle_days, idle_share, punish_idle_days, punishment_at
++from trading_gpt_v0.registry import do_nothing_label
++
++BASE = {"name": "m", "datasets": [{"name": "syn_small", "weight": 1.0}], "architecture": "tiny"}
++PUNISHED = {"name": "pun", "datasets": [{"name": "syn_small", "weight": 1.0}], "architecture": "tiny",
++            "shape": "flexible", "management": "bracket",
++            "training": {"iters": 2, "pretrain_steps": 5, "bc_steps": 5, "bc_days": 4, "val_days": 2,
++                         "days_per_iter": 4, "eval_every": 1, "do_nothing": "punished"}}
++
++
++def train_spec(**training):
++    return resolve_train(model_spec_from_dict(dict(BASE, training=training)))
++
++
++def test_do_nothing_settings_defaults_and_validation():
++    t = train_spec()
++    assert (t.do_nothing, t.do_nothing_punishment, t.do_nothing_fade) == ("free", 0.05, True)
++    t = train_spec(do_nothing="punished", do_nothing_punishment=1, do_nothing_fade=False)
++    assert (t.do_nothing, t.do_nothing_punishment, t.do_nothing_fade) == ("punished", 1.0, False)
++    assert isinstance(t.do_nothing_punishment, float)
++    for bad, msg in ((dict(do_nothing="sometimes"), "do_nothing must be one of"),
++                     (dict(do_nothing_punishment=0), "do_nothing_punishment must be"),
++                     (dict(do_nothing_punishment=-0.1), "do_nothing_punishment must be"),
++                     (dict(do_nothing_punishment=1.5), "do_nothing_punishment must be"),
++                     (dict(do_nothing_punishment=True), "do_nothing_punishment must be"),
++                     (dict(do_nothing_punishment="0.05"), "do_nothing_punishment must be"),
++                     (dict(do_nothing_fade="yes"), "do_nothing_fade must be"),
++                     (dict(do_nothing_level=0.1), "unknown keys")):
++        with pytest.raises(TGPTError, match=msg):
++            train_spec(**bad)
++
++
++def test_punishment_schedule():
++    free = train_spec(do_nothing_punishment=0.2)
++    stay = train_spec(do_nothing="punished", do_nothing_punishment=0.2, do_nothing_fade=False)
++    fade = train_spec(do_nothing="punished", do_nothing_punishment=0.2)
++    assert [punishment_at(free, it, 300) for it in (0, 150, 299)] == [0.0, 0.0, 0.0]
++    assert [punishment_at(stay, it, 300) for it in (0, 150, 299)] == [0.2, 0.2, 0.2]
++    assert punishment_at(fade, 0, 300) == 0.2
++    assert punishment_at(fade, 75, 300) == pytest.approx(0.2 * (1 - 75 / 149.5))
++    assert [punishment_at(fade, it, 300) for it in (150, 200, 299)] == [0.0, 0.0, 0.0]  # the second half is free
++    assert punishment_at(fade, 0, 1) == 0.2  # a one-iteration run (a short final model) gets full strength
++
++
++def test_idle_days_get_the_punishment_on_their_last_decision():
++    # day 0: two entry decisions, no trade -> idle; day 1: traded -> not idle; day 2: no chance -> not idle;
++    # day 3: entry decisions listed out of bar order, no trade -> idle, and its last decision is the one at bar 10
++    def rec(day, bar, kind):
++        return dict(day=day, bar=bar, kind=kind)
++
++    records = [rec(0, 3, 0), rec(0, 7, 0), rec(1, 5, 0), rec(1, 6, 1), rec(1, 8, 1), rec(3, 10, 0), rec(3, 2, 0)]
++    daily = pd.DataFrame({"n_trades": [0, 1, 0, 0]})
++    rewards = [np.zeros(12), np.array([0, 0, 0, 0, 0, 0, 0, 0.5, 0, -0.25, 0, 0]), np.zeros(12), np.zeros(12)]
++    assert idle_days(records, daily) == [0, 3]
++    assert idle_share(records, daily) == pytest.approx(2 / 3)
++    assert idle_share([rec(1, 6, 1)], daily) == 0.0  # no entry decision at all: no chance, so not idle
++    R, by_day = decision_rewards(records, rewards)
++    np.testing.assert_allclose(R, [0, 0, 0, 0.5, -0.25, 0, 0])
++    out = punish_idle_days(R, by_day, records, daily, 0.05)
++    np.testing.assert_allclose(out, [0, -0.05, 0, 0.5, -0.25, -0.05, 0])  # day 0 at bar 7, day 3 at bar 10
++    np.testing.assert_allclose(R, [0, 0, 0, 0.5, -0.25, 0, 0])  # the input is left unchanged
++
++
++def test_report_and_list_labels():
++    free, fade = train_spec(), train_spec(do_nothing="punished")
++    stay = train_spec(do_nothing="punished", do_nothing_punishment=0.1, do_nothing_fade=False)
++    assert _learning_text(free) == "doing nothing was free (no punishment for days without a trade)."
++    assert _learning_text(fade) == ("a day with a chance to trade but no trade was punished by 0.05% of capital, "
++                                    "fading to zero halfway through learning. The results below are real profit; the "
++                                    "punishment is not counted.")
++    assert "punished by 0.1% of capital, for the whole of learning." in _learning_text(stay)
++    assert do_nothing_label({"training": {}}) == "free"  # a card from before this setting existed
++    assert do_nothing_label({"training": {"do_nothing": "punished", "do_nothing_punishment": 0.05,
++                                          "do_nothing_fade": True}}) == "punished 0.05%, fades"
++    assert do_nothing_label({"training": {"do_nothing": "punished", "do_nothing_punishment": 0.1,
++                                          "do_nothing_fade": False}}) == "punished 0.1%, stays"
++
++
++def test_new_model_flag(workdir):
++    main(["new-model", "--name", "pun", "--datasets", "syn_small:1", "--preset", "tiny", "--do-nothing", "punished"])
++    assert yaml.safe_load((workdir / "configs/models/pun.yaml").read_text())["training"] == {"do_nothing": "punished"}
++    main(["new-model", "--name", "fre", "--datasets", "syn_small:1", "--preset", "tiny"])
++    assert "training" not in yaml.safe_load((workdir / "configs/models/fre.yaml").read_text())
++
++
++def test_training_with_punishment(workdir):
++    write_yaml(workdir / "configs/models/pun.yaml", PUNISHED)
++    main(["data", "import", "--dataset", "syn_small"])
++    main(["data", "build", "--dataset", "syn_small"])
++    main(["train", "--model", "pun"])
++    card = json.loads((workdir / "models/pun/model_card.json").read_text())
++    tr = card["training"]
++    assert (tr["do_nothing"], tr["do_nothing_punishment"], tr["do_nothing_fade"]) == ("punished", 0.05, True)
++    ppo = pd.read_csv(workdir / "models/pun/train_log.csv").query("stage == 'ppo'")
++    assert ppo["punishment"].tolist() == [0.05, 0.0]  # full strength in the first iteration, 0 in the last
++    assert ppo["train_idle_share"].between(0, 1).all()
+diff --git a/trading_gpt_v0/tests/test_tg_end_to_end.py b/trading_gpt_v0/tests/test_tg_end_to_end.py
+index e2bb94a..b0a1be3 100644
+--- a/trading_gpt_v0/tests/test_tg_end_to_end.py
++++ b/trading_gpt_v0/tests/test_tg_end_to_end.py
+@@ -64,3 +64,6 @@ def test_smoke_all_styles(built, model):
+     main(["signal", "--model", model, "--csv", str(recent)])
+     assert any((built / "signals" / model).glob("*.json"))
+     main(["compare", "--models", model])
++    if model == "syn_flex_bracket":  # this smoke model learned with doing nothing punished
++        assert "no trade was punished by 0.05% of capital, fading" in (out / "report.md").read_text()
++        assert "| punished 0.05%, fades |" in (built / "runs/compare_test.md").read_text()
