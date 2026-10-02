@@ -59,10 +59,16 @@ class DayData:
     label: int = 0
     pip: float = 0.0001
     series: int = 0
+    n_grid: int = 0      # calendar length of the day (the live day may have fewer bars so far)
 
     @property
     def n(self) -> int:
         return len(self.C)
+
+    @property
+    def last(self) -> int:
+        """Index of the day's final bar on the calendar (flatten there)."""
+        return (self.n_grid or self.n) - 1
 
 
 def firm_candidates(feats: np.ndarray, trading) -> tuple[np.ndarray, np.ndarray]:
@@ -93,7 +99,8 @@ def make_day(arrays: dict, start: int, end: int, trading, costs: dict, pip: floa
                    spread=spread, atr=np.asarray(arrays["atr"][sl], dtype=float),
                    levels=np.asarray(arrays["levels"][sl], dtype=float), feats=feats, cand_up=cu, cand_dn=cd,
                    ts=np.asarray(arrays["ts"][sl]), slippage=costs["slippage_pips"] * pip,
-                   commission=costs["commission_rate"], symbol=symbol, label=label, pip=pip, series=series)
+                   commission=costs["commission_rate"], symbol=symbol, label=label, pip=pip, series=series,
+                   n_grid=int(arrays["n_grid"][start]))
 
 
 class Position:
@@ -126,7 +133,7 @@ class DayEnv:
 
     def _entries_allowed(self) -> bool:
         return (not self.blocked and self.trades_today < self.t.max_trades_per_day
-                and self.i <= self.d.n - 1 - self.t.no_entry_last_bars and self.pos is None and self.order is None)
+                and self.i <= self.d.last - self.t.no_entry_last_bars and self.pos is None and self.order is None)
 
     def side_allowed(self, s: int) -> bool:
         if not self._entries_allowed():
@@ -136,7 +143,7 @@ class DayEnv:
         return bool(self.d.cand_up[self.i] if s == 1 else self.d.cand_dn[self.i])
 
     def kind(self) -> str:
-        if self.done or self.i >= self.d.n - 1:
+        if self.done or self.i >= self.d.last:
             return "none"
         if self.pos is None and self.order is None:
             return "entry" if (self.side_allowed(1) or self.side_allowed(-1)) else "none"
@@ -516,7 +523,7 @@ class DayEnv:
         if o is not None:
             s = o["side"]
             S = o["sl"][0]
-            if j == d.n - 1:
+            if j == d.last:
                 self.order = None
             elif s * (d.O[j] - S) <= 0:
                 self.order = None
@@ -551,7 +558,7 @@ class DayEnv:
         elif P <= -self.t.daily_loss_limit / 100:
             self.order = None
             self.blocked = True
-        if j == d.n - 1:
+        if j == d.last:
             if self.pos is not None:
                 self._close(1.0, d.C[j], j, "day_end")
             self.order = None
@@ -567,7 +574,7 @@ class DayEnv:
         r = utility(P, self.t.caution) - utility(self.P_prev, self.t.caution)
         self.P_prev = P
         self.i = j
-        if j >= self.d.n - 1:
+        if j >= self.d.n - 1:  # end of the day, or of the data available so far
             self.done = True
         return r
 

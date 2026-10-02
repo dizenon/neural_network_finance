@@ -48,6 +48,7 @@ class DayRun:
     daily: pd.DataFrame
     trades: list
     opportunities: int
+    entries: int = 0
     records: list = field(default_factory=list)  # decision rows (when record=True)
     rewards: list = field(default_factory=list)   # per-day per-bar reward arrays (when record=True)
 
@@ -65,6 +66,7 @@ def run_days(policy, datasets, picks, trading, management: str, shape: str, cost
              batch: int = 64) -> DayRun:
     rows_out, trades, records, rewards = [], [], [], []
     opp = 0
+    entries = 0
     for start in range(0, len(picks), batch):
         chunk = picks[start:start + batch]
         envs = [env_for(datasets[di], row, trading, management, shape, costs_list[di]) for di, row in chunk]
@@ -80,6 +82,8 @@ def run_days(policy, datasets, picks, trading, management: str, shape: str, cost
                 res = policy.act(rows)
                 for r, (b, env, obs) in enumerate(rows):
                     acts[b] = res["actions"][r]
+                    if obs["kind"] == "entry" and res["actions"][r][0] > 0:
+                        entries += 1
                     if record:
                         records.append(dict(day=start + b, bar=obs["bar"], kind=0 if obs["kind"] == "entry" else 1,
                                             pos=obs["pos"], lv=obs["lv"], masks=obs["masks"],
@@ -103,7 +107,8 @@ def run_days(policy, datasets, picks, trading, management: str, shape: str, cost
             opp += env.opportunities
         if record:
             rewards.extend(rew)
-    return DayRun(daily=pd.DataFrame(rows_out), trades=trades, opportunities=opp, records=records, rewards=rewards)
+    return DayRun(daily=pd.DataFrame(rows_out), trades=trades, opportunities=opp, entries=entries,
+                  records=records, rewards=rewards)
 
 
 def apply_kill_switch(daily: pd.DataFrame, trades: list, max_dd: float):

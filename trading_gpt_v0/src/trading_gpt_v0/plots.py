@@ -171,7 +171,7 @@ def plot_trade(day: dict, trade: dict, path: Path) -> None:
     if np.isfinite(lv[LI[f"{p}_fvg_near"]]):
         a, b = lv[LI[f"{p}_fvg_near"]], lv[LI[f"{p}_fvg_far"]]
         ax.add_patch(plt.Rectangle((trade["decision_bar"] - 6, min(a, b)), 12, abs(a - b), facecolor="#86b6ef",
-                                   alpha=0.4, edgecolor="none", label="fair value gap"))
+                                   alpha=0.4, edgecolor="none", label="fair value gap", zorder=0))
     if np.isfinite(lv[LI[f"{p}_sweep_ext"]]):
         ax.axhline(lv[LI[f"{p}_sweep_ext"]], color=TEXT_2, linewidth=1, linestyle=":", label="swept extreme")
     if np.isfinite(lv[LI[f"{p}_mss_lvl"]]):

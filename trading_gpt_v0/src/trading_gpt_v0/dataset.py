@@ -168,7 +168,7 @@ def summary(ds: TGDataset) -> str:
     held = [s["symbol"] for s in ds.series if s["holdout"]]
     if held:
         lines.append(f"  held-out series: {held}")
-    lines.append(f"  mean missing fraction: {1 - float(np.asarray(ds.a['filled']).mean()):.3f} real bars")
+    lines.append(f"  forward-filled (missing) bars: {100 * float(np.asarray(ds.a['filled']).mean()):.1f}%")
     return "\n".join(lines)
 
 
