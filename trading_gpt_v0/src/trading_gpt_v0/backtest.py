@@ -83,8 +83,9 @@ def run_days(policy, datasets, picks, trading, management: str, shape: str, cost
                     if record:
                         records.append(dict(day=start + b, bar=obs["bar"], kind=0 if obs["kind"] == "entry" else 1,
                                             pos=obs["pos"], lv=obs["lv"], masks=obs["masks"],
-                                            action=res["actions"][r], logp=float(res["logp"][r]),
-                                            value=float(res["value"][r])))
+                                            action=res["actions"][r],
+                                            logp=float(res["logp"][r]) if "logp" in res else 0.0,
+                                            value=float(res["value"][r]) if "value" in res else 0.0))
             for b in live:
                 i = envs[b].i
                 rew[b][i + 1] = envs[b].step(acts.get(b))
